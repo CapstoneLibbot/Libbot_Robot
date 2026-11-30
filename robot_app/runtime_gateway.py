@@ -140,6 +140,7 @@ class RobotRuntimeGateway:
         self._last_scan_ros_stamp_ns: Optional[int] = None
         self._localization_attempt_start_stamp_ns = 0
         self._localization_attempt_id = 0
+        self._auto_return_pending_attempt_id: Optional[int] = None
         self._active_map_id: Optional[str] = None
         self._navigation_map_id: Optional[str] = None
         self._manual_command_lock = threading.Lock()
@@ -464,6 +465,7 @@ class RobotRuntimeGateway:
             self._publish_stop()
             with self._lock:
                 self._localization_attempt_id += 1
+                self._auto_return_pending_attempt_id = None
                 self._amcl_samples.clear()
                 self.localization_state = "UNLOCALIZED"
                 self.navigation_mode_state = "STOPPED"
@@ -1038,6 +1040,7 @@ class RobotRuntimeGateway:
                 )
             with self._lock:
                 self._localization_attempt_id += 1
+                self._auto_return_pending_attempt_id = None
                 self._amcl_samples.clear()
                 self.localization_state = "UNLOCALIZED"
                 self.navigation_mode_state = "FETCHING_MAP"
@@ -1330,6 +1333,7 @@ class RobotRuntimeGateway:
             self.navigation_state = "CANCELED" if had_active_goal else "IDLE"
             self._localization_attempt_id += 1
             attempt_id = self._localization_attempt_id
+            self._auto_return_pending_attempt_id = attempt_id
             self._amcl_samples.clear()
             self._last_scan_monotonic = None
             self._last_scan_ros_stamp_ns = None
@@ -1530,6 +1534,54 @@ class RobotRuntimeGateway:
                 self.error = None
                 self._pose_map_path = self._navigation_map_path
 
+        self._return_to_wait_point_after_localization(attempt_id)
+
+    def _return_to_wait_point_after_localization(self, attempt_id: int) -> None:
+        with self._lock:
+            if (
+                attempt_id != self._localization_attempt_id
+                or self.localization_state != "LOCALIZED"
+                or self.navigation_mode_state != "READY"
+            ):
+                return
+
+        try:
+            target = self.get_wait_endpoint()
+        except Exception as exc:
+            self._record_wait_point_return_failure(attempt_id, str(exc))
+            return
+
+        result = self._start_navigation({
+            "command_id": uuid.uuid4().hex,
+            "target": {key: target[key] for key in ("x", "y", "theta")},
+            "speed_mode": "NORMAL",
+            "obstacle_policy": "WAIT_RESUME",
+            "timeout_sec": 180,
+            "_localization_attempt_id": attempt_id,
+        })
+        if result.get("status") != "accepted":
+            self._record_wait_point_return_failure(
+                attempt_id,
+                str(result.get("message") or "Nav2 rejected the wait-point goal."),
+            )
+            return
+
+        print(
+            f"Localized successfully; returning to {target.get('name', 'the wait point')}.",
+            flush=True,
+        )
+
+    def _record_wait_point_return_failure(self, attempt_id: int, message: str) -> None:
+        with self._lock:
+            if attempt_id != self._localization_attempt_id:
+                return
+            if self._auto_return_pending_attempt_id == attempt_id:
+                self._auto_return_pending_attempt_id = None
+            if self.navigation_state not in {"SENDING", "NAVIGATING", "CANCELING"}:
+                self.navigation_state = "FAILED"
+            self.error = f"WAIT_POINT_RETURN_FAILED: {message}"
+        print(f"Could not return to the wait point: {message}", flush=True)
+
     def _call_navigation_lifecycle(self, command: str, timeout_sec: float) -> bool:
         client = self._navigation_lifecycle_client
         if client is None:
@@ -1652,6 +1704,7 @@ class RobotRuntimeGateway:
         with self._lock:
             if attempt_id != self._localization_attempt_id:
                 return
+            self._auto_return_pending_attempt_id = None
             self.localization_state = "UNLOCALIZED"
             self.navigation_mode_state = "ERROR"
             self.error = error_code
@@ -2170,6 +2223,17 @@ class RobotRuntimeGateway:
         except (TypeError, ValueError, OverflowError):
             timeout_sec = 180.0
         with self._lock:
+            expected_localization_attempt = payload.get("_localization_attempt_id")
+            if (
+                expected_localization_attempt is not None
+                and expected_localization_attempt != self._localization_attempt_id
+            ):
+                return self._failure("The localization attempt was superseded before returning to the wait point.")
+            if (
+                self._auto_return_pending_attempt_id == self._localization_attempt_id
+                and expected_localization_attempt != self._localization_attempt_id
+            ):
+                return self._failure("The robot is preparing its automatic return to the wait point.")
             if self.navigation_state in {"SENDING", "NAVIGATING", "CANCELING"}:
                 return self._failure("A navigation goal is already active.")
             if self.navigation_mode_state != "READY" or self.localization_state != "LOCALIZED":
@@ -2179,6 +2243,8 @@ class RobotRuntimeGateway:
             generation = self._goal_timeout_generation
             self.active_goal_id = command_id
             self._active_goal_request = dict(payload)
+            if expected_localization_attempt == self._auto_return_pending_attempt_id:
+                self._auto_return_pending_attempt_id = None
             self.navigation_state = "SENDING"
             self.error = None
             self._goal_timeout_sec = timeout_sec

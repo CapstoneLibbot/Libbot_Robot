@@ -47,6 +47,8 @@ This repository contains the **Client Application** running on the robot's **Ras
 
 After a successful physical workflow, the robot returns to the active map's wait point. Configure one active endpoint named `WAIT`/`WAIT POINT`, or one active endpoint of type `PARK`. A named wait endpoint takes precedence. Failed, cancelled, simulated, and charger workflows do not trigger this return.
 
+When an operator sets the physical robot's initial pose, AMCL must first report a stable localization and Nav2 must become ready. The robot then automatically navigates to the active map's `WAIT` endpoint, falling back to its unique `PARK` endpoint. Set the initial pose to the robot's actual current position and heading; it is an estimate for localization, not a request for the robot to find its position globally.
+
 1. **TCP Communication Layer:** Listens to incoming workflow jobs from the .NET server[cite: 1].
 2. **Workflow Engine:** Parses the JSON array of steps, manages state (Context), handles branching logic (IF/ELSE), and executes the tasks[cite: 2].
 3. **Hardware Abstraction Layer (HAL):** Connects the software logic to physical components like ROS/Nav2 (Navigation), Cameras (Barcode/RFID scanning), Speakers (TTS), and Touch Displays.
