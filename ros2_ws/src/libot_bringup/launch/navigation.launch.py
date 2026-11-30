@@ -7,7 +7,7 @@ from launch.actions import (
     IncludeLaunchDescription,
     OpaqueFunction,
 )
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -53,6 +53,11 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "use_slam",
+            default_value="false",
+            description="Use the live SLAM map and transform instead of map_server and AMCL.",
+        ),
         DeclareLaunchArgument(
             "map",
             default_value="/ros2_ws/maps/library_map.yaml",
@@ -152,6 +157,7 @@ def generate_launch_description():
             executable="map_server",
             name="map_server",
             output="screen",
+            condition=UnlessCondition(LaunchConfiguration("use_slam")),
             parameters=[
                 LaunchConfiguration("params_file"),
                 {
@@ -165,6 +171,7 @@ def generate_launch_description():
             executable="amcl",
             name="amcl",
             output="screen",
+            condition=UnlessCondition(LaunchConfiguration("use_slam")),
             parameters=[
                 LaunchConfiguration("params_file"),
                 {
@@ -262,6 +269,7 @@ def generate_launch_description():
             executable="lifecycle_manager",
             name="lifecycle_manager_localization",
             output="screen",
+            condition=UnlessCondition(LaunchConfiguration("use_slam")),
             parameters=[{
                 "autostart": True,
                 "node_names": ["map_server", "amcl"],

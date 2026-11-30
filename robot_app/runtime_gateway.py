@@ -155,6 +155,9 @@ class RobotRuntimeGateway:
         self._manual_active = False
         self._last_manual_command = 0.0
         self._mapping_process: Optional[subprocess.Popen[Any]] = None
+        self._autonomous_mapping_active = False
+        self._autonomous_mapping_state = "STOPPED"
+        self._autonomous_mapping_message: Optional[str] = None
         self._navigation_process: Optional[subprocess.Popen[Any]] = None
         self._navigation_map_path: Optional[str] = None
         self._navigation_zones: list[Dict[str, Any]] = []
@@ -244,6 +247,12 @@ class RobotRuntimeGateway:
         self._node.create_subscription(Path, "/plan", self._on_plan, 10)
         self._node.create_subscription(BatteryState, "/battery_state", self._on_battery, 10)
         self._node.create_subscription(String, "/libot/patrol_observation", self._on_patrol_observation, 10)
+        self._node.create_subscription(
+            String,
+            "/libot/autonomous_mapping/state",
+            self._on_autonomous_mapping_state,
+            10,
+        )
         self._tf_buffer = Buffer(node=self._node)
         self._tf_listener = TransformListener(self._tf_buffer, self._node)
         self._tf_timer = self._node.create_timer(0.1, self._update_pose_from_tf)
@@ -343,6 +352,15 @@ class RobotRuntimeGateway:
                 self._patrol_capture_observations.append(observation)
             self._patrol_observation_condition.notify_all()
 
+    def _on_autonomous_mapping_state(self, message: Any) -> None:
+        try:
+            state = json.loads(message.data)
+        except (TypeError, json.JSONDecodeError):
+            state = {"state": "UNKNOWN", "message": str(getattr(message, "data", ""))}
+        with self._lock:
+            self._autonomous_mapping_state = str(state.get("state", "UNKNOWN")).upper()
+            self._autonomous_mapping_message = str(state.get("message", "")) or None
+
     def handle_request(self, payload: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(payload, dict):
             return None
@@ -411,9 +429,23 @@ class RobotRuntimeGateway:
             # that worker from starting Nav2 while SLAM is active.
             self._navigation_bootstrap_complete = True
             return self._start_mapping()
+        if command == "start_autonomous_mapping":
+            self._navigation_bootstrap_complete = True
+            return self._start_autonomous_mapping()
+        if command == "stop_autonomous_mapping":
+            self._terminate_process(self._mapping_process)
+            self._mapping_process = None
+            self._autonomous_mapping_active = False
+            self._autonomous_mapping_state = "STOPPED"
+            self._autonomous_mapping_message = "Autonomous mapping stopped."
+            self._publish_stop()
+            return {"status": "accepted"}
         if command == "stop_mapping":
             self._terminate_process(self._mapping_process)
             self._mapping_process = None
+            self._autonomous_mapping_active = False
+            self._autonomous_mapping_state = "STOPPED"
+            self._autonomous_mapping_message = "Mapping stopped."
             self._publish_stop()
             return {"status": "accepted"}
         if command == "save_map":
@@ -618,6 +650,8 @@ class RobotRuntimeGateway:
         if self._navigation_process is not None and self._navigation_process.poll() is None:
             return self._failure("Stop Nav2 before starting SLAM mapping.")
         if self._mapping_process is not None and self._mapping_process.poll() is None:
+            if self._autonomous_mapping_active:
+                return self._failure("Stop autonomous mapping before switching to manual SLAM.")
             return {"status": "accepted", "message": "SLAM mapping is already running."}
         try:
             with self._lock:
@@ -643,6 +677,46 @@ class RobotRuntimeGateway:
             return {"status": "accepted"}
         except OSError as exc:
             return self._failure(f"Could not start SLAM mapping: {exc}")
+
+    def _start_autonomous_mapping(self) -> Dict[str, Any]:
+        if self._node is None:
+            return self._failure(self.error or "ROS is unavailable.")
+        if self._navigation_process is not None and self._navigation_process.poll() is None:
+            return self._failure("Stop Nav2 before starting autonomous mapping.")
+        if self._mapping_process is not None and self._mapping_process.poll() is None:
+            return self._failure("Stop the current SLAM session before starting autonomous mapping.")
+        try:
+            with self._lock:
+                self._map = None
+                self.localization_state = "UNLOCALIZED"
+                self._pose_map_path = None
+                self.error = None
+                self._autonomous_mapping_state = "STARTING"
+                self._autonomous_mapping_message = "Starting SLAM and Nav2 frontier exploration."
+            self._mapping_process = subprocess.Popen(
+                [
+                    "ros2", "launch", "libot_bringup", "autonomous_mapping.launch.py",
+                    "use_hardware:=false",
+                    f"use_sim_time:={'true' if self.use_sim_time else 'false'}",
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(0.25)
+            if self._mapping_process.poll() is not None:
+                self._mapping_process = None
+                self._autonomous_mapping_state = "ERROR"
+                self._autonomous_mapping_message = "Could not start autonomous mapping."
+                return self._failure("Could not start the autonomous mapping launch.")
+            self._autonomous_mapping_active = True
+            with self._lock:
+                self._resume_navigation_after_manual_stop = False
+            return {"status": "accepted"}
+        except OSError as exc:
+            self._autonomous_mapping_active = False
+            self._autonomous_mapping_state = "ERROR"
+            self._autonomous_mapping_message = str(exc)
+            return self._failure(f"Could not start autonomous mapping: {exc}")
 
     def _auto_navigation_loop(self) -> None:
         with self._lock:
@@ -2574,11 +2648,16 @@ class RobotRuntimeGateway:
     def _post_telemetry(self) -> None:
         with self._lock:
             mapping_active = self._mapping_process is not None and self._mapping_process.poll() is None
+            if not mapping_active and self._autonomous_mapping_active:
+                self._autonomous_mapping_active = False
+                if self._autonomous_mapping_state not in {"COVERAGE_COMPLETE", "STOPPED"}:
+                    self._autonomous_mapping_state = "ERROR"
+                    self._autonomous_mapping_message = "Autonomous mapping stopped unexpectedly."
             navigation_active = (
                 self._navigation_process is not None
                 and self._navigation_process.poll() is None
                 and self._navigation_map_path is not None
-            )
+            ) or (mapping_active and self._autonomous_mapping_active)
             if self.use_sim_time and self._action_client is not None:
                 self.navigation_ready_state = self._action_client.server_is_ready()
                 self.navigation_mode_state = "READY" if self.navigation_ready_state else "FETCHING_MAP"
@@ -2599,6 +2678,8 @@ class RobotRuntimeGateway:
                 "error": self.error,
                 "mappingActive": mapping_active,
                 "navigationActive": navigation_active,
+                "autonomousMappingState": self._autonomous_mapping_state,
+                "autonomousMappingMessage": self._autonomous_mapping_message,
                 "navigationReady": bool(
                     self.navigation_mode_state == "READY"
                     and self._action_client is not None

@@ -11,6 +11,17 @@ forwards ROS `/map` and telemetry to the backend; Dispatch polls the SIM map
 and shows the latest occupancy grid. If it says it is waiting for a map, check
 that the map server is publishing `/map` and the gateway can reach the backend.
 
+## Autonomous SLAM exploration
+
+On a physical robot, the operator map page can start autonomous mapping through
+the runtime gateway. The gateway launches
+`ros2 launch libot_bringup autonomous_mapping.launch.py`; this starts SLAM,
+Nav2 against SLAM's live map, and a frontier explorer that navigates to free
+areas beside unknown cells. The gateway already owns the hardware bringup, so
+the mapping launch uses `use_hardware:=false`. The explorer stops issuing goals
+after three successive map updates contain no usable frontier; the operator
+can then save the current map or stop the mapping session.
+
 ![Python Version](https://img.shields.io/badge/python-3.8%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-Raspberry%20Pi%204-cc2244)
 ![License](https://img.shields.io/badge/license-MIT-green)
