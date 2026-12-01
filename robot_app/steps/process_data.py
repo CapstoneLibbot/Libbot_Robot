@@ -215,7 +215,6 @@ class ProcessDataStep(BaseStep):
         endpoint_id = str(values.get("endpoint_id") or "")
         endpoint_name = str(values.get("endpoint_name") or "")
         evidence_id = str(uuid.uuid4())
-        waypoint = values.get("waypoint")
         if runtime_id == "sim":
             self._require_base_url(base_url)
             result = self._json_request(
@@ -241,21 +240,12 @@ class ProcessDataStep(BaseStep):
         scanner = BarcodeScanner({"device": detector.get("device") or self.config.get("device")})
         captured_at = datetime.now(timezone.utc).isoformat()
         image: Optional[bytes] = None
-        category = None
-        confidence = None
-        tilt_degrees = None
         message = None
         if str(values.get("move_status", "")).upper() == "COMPLETED":
             try:
-                capture = scanner.patrol_command("patrol_inspect", timeout_sec=45.0)
+                capture = scanner.patrol_command("capture", timeout_sec=10.0)
                 if capture.get("status") == "captured" and capture.get("image_base64"):
                     image = base64.b64decode(str(capture["image_base64"]), validate=True)
-                    captured_at = str(capture.get("observed_at_utc") or captured_at)
-                    detection = capture.get("detection")
-                    if isinstance(detection, dict):
-                        category = "LEANING_BOOK_PRESENT"
-                        confidence = float(detection.get("confidence", 0))
-                        tilt_degrees = float(detection.get("tilt_degrees", 0))
                 else:
                     message = str(capture.get("message") or "Camera did not return a JPEG frame.")
             except (OSError, ValueError, TypeError) as exc:
@@ -263,22 +253,19 @@ class ProcessDataStep(BaseStep):
         else:
             message = str(values.get("move_status") or "Robot did not reach the endpoint.")
 
-        uploader = PatrolEvidenceUploader(base_url, job_id, runtime_id, execution_id)
+        uploader = PatrolEvidenceUploader(
+            base_url, job_id, runtime_id, execution_id, timeout_sec=self.timeout_sec,
+        )
         upload = uploader.upload_and_record(
             evidence_id=evidence_id,
             evidence_type="ENDPOINT_CAPTURE",
             path_id=path_id,
             image=image,
             observed_at_utc=captured_at,
-            category=category,
-            severity="MEDIUM" if category else None,
-            confidence=confidence,
-            tilt_degrees=tilt_degrees,
             endpoint_id=endpoint_id,
             endpoint_name=endpoint_name,
-            waypoint=waypoint,
             message=message,
-            notify_librarian=category is not None,
+            notify_librarian=False,
         )
         capture_status = "CAPTURED" if upload.get("upload_status") == "UPLOADED" else "FAILED"
         return {
@@ -286,7 +273,6 @@ class ProcessDataStep(BaseStep):
             "evidence_id": evidence_id,
             "endpoint_id": endpoint_id,
             "object_key": upload.get("object_key"),
-            "category": category,
             "message": message or upload.get("upload_error"),
         }
 

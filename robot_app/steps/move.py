@@ -318,42 +318,17 @@ class MoveStep(BaseStep):
             "current_pose": current_pose,
         }
         capture_started = False
-        patrol_reporter = None
         patrol_obstacle_monitor = None
         patrol_obstacle_start_error = None
-        patrol_detector_error = None
-        detector_config = self.config.get("_patrol_detector")
-        if self.scan_while_moving and isinstance(detector_config, dict) \
-                and str(context.get("runtime_id", "real")).lower() == "real" \
-                and resolved_goal.get("path_id"):
-            try:
-                from hardware.patrol_detection import PatrolDetectionReporter
-                patrol_reporter = PatrolDetectionReporter(
-                    scanner_device=str(detector_config.get("device") or ""),
-                    backend_base_url=str(
-                        os.getenv("LIBOT_BACKEND_URL")
-                        or self.config.get("backend_base_url")
-                        or context.get("backend_base_url")
-                        or ""
-                    ).strip().rstrip("/"),
-                    job_id=str(context.get("job_id") or context.get("task_id") or ""),
-                    execution_id=str(context.get("execution_id") or ""),
-                    path_id=str(resolved_goal.get("path_id")),
-                    waypoint=requested_target,
-                    threshold=float(detector_config.get("threshold", 0.70)),
-                )
-                if not patrol_reporter.start():
-                    patrol_detector_error = patrol_reporter.last_error
-            except Exception as exc:
-                patrol_detector_error = f"Could not start patrol leaning-book detection: {exc}"
-        if self.scan_while_moving and isinstance(detector_config, dict) \
+        camera_config = self.config.get("_patrol_camera")
+        if self.scan_while_moving and isinstance(camera_config, dict) \
                 and str(context.get("runtime_id", "real")).lower() == "real" \
                 and resolved_goal.get("path_id") and self.runtime_gateway is not None \
                 and callable(getattr(self.runtime_gateway, "get_collision_monitor_state", None)):
             try:
                 from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
                 patrol_obstacle_monitor = PatrolObstacleMonitor(
-                    scanner_device=str(detector_config.get("device") or ""),
+                    scanner_device=str(camera_config.get("device") or ""),
                     backend_base_url=str(
                         os.getenv("LIBOT_BACKEND_URL")
                         or self.config.get("backend_base_url")
@@ -379,9 +354,6 @@ class MoveStep(BaseStep):
             nav_result = self.navigation.navigate(goal)
         finally:
             capture = {"observations": [], "actual_distance_m": 0.0}
-            if patrol_reporter is not None:
-                patrol_reporter.stop()
-                patrol_detector_error = patrol_reporter.last_error or patrol_detector_error
             if patrol_obstacle_monitor is not None:
                 patrol_obstacle_monitor.stop()
             if capture_started:
@@ -446,15 +418,11 @@ class MoveStep(BaseStep):
             "observations": capture.get("observations", []),
             "actual_distance_m": float(capture.get("actual_distance_m", 0.0) or 0.0),
         }
-        if patrol_detector_error:
-            result["patrol_detection_error"] = patrol_detector_error
-            result["status"] = "error"
-            result["message"] = patrol_detector_error
         obstacle_reporting_error = patrol_obstacle_start_error or (
             patrol_obstacle_monitor.last_error if patrol_obstacle_monitor is not None else None
         )
         if obstacle_reporting_error:
             result["patrol_obstacle_reporting_error"] = obstacle_reporting_error
-        if message and not patrol_detector_error:
+        if message:
             result["message"] = message
         return result

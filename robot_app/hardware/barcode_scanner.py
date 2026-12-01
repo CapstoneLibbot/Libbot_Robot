@@ -77,17 +77,9 @@ class BarcodeScanner:
         except Exception as exc:
             return {"status": "error", "message": f"IMX500 camera unavailable: {exc}"}
 
-    def patrol_status(self) -> Dict[str, Any]:
-        if not str(self.device or "").startswith("imx500-tcp://"):
-            return {"status": "error", "message": "Patrol detection requires the IMX500 TCP camera service."}
-        try:
-            return self._send_imx500_tcp_command({"command": "patrol_status"}, timeout_sec=15.0, max_response_bytes=65536)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            return {"status": "error", "message": f"Patrol detector service unavailable: {exc}"}
-
     def patrol_command(self, command: str, **values: Any) -> Dict[str, Any]:
         if not str(self.device or "").startswith("imx500-tcp://"):
-            return {"status": "error", "message": "Patrol detection requires the IMX500 TCP camera service."}
+            return {"status": "error", "message": "Camera commands require the IMX500 TCP camera service."}
         timeout_sec = float(values.pop("timeout_sec", 4.0))
         return self._send_imx500_tcp_command({"command": command, **values}, timeout_sec=timeout_sec, max_response_bytes=8 * 1024 * 1024)
 

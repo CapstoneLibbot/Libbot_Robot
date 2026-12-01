@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import urllib.error
 import urllib.request
@@ -7,13 +8,21 @@ from typing import Any, Dict, Optional
 
 
 class PatrolEvidenceUploader:
-    """Uploads JPEG evidence directly to a private R2 bucket using backend tickets."""
+    """Sends JPEG evidence to the backend, which stores it in the private R2 bucket."""
 
-    def __init__(self, backend_base_url: str, job_id: str, runtime_id: str, execution_id: str):
+    def __init__(
+        self,
+        backend_base_url: str,
+        job_id: str,
+        runtime_id: str,
+        execution_id: str,
+        timeout_sec: float = 12.0,
+    ):
         self.backend_base_url = backend_base_url.rstrip("/")
         self.job_id = job_id
         self.runtime_id = runtime_id
         self.execution_id = execution_id
+        self.timeout_sec = max(float(timeout_sec), 1.0)
 
     def upload_and_record(
         self,
@@ -25,50 +34,15 @@ class PatrolEvidenceUploader:
         observed_at_utc: str,
         category: Optional[str] = None,
         severity: Optional[str] = None,
-        confidence: Optional[float] = None,
-        tilt_degrees: Optional[float] = None,
         endpoint_id: Optional[str] = None,
         endpoint_name: Optional[str] = None,
-        waypoint: Any = None,
         message: Optional[str] = None,
         notify_librarian: bool = False,
     ) -> Dict[str, Any]:
         if not self.backend_base_url or not self.job_id or not self.execution_id:
             raise ValueError("Patrol evidence requires backend, job and execution identifiers.")
 
-        object_key = None
-        upload_status = "FAILED"
-        upload_error = None
-        if image is not None:
-            try:
-                ticket = self._json_request(
-                    f"{self.backend_base_url}/api/workflow-data/patrol/evidence/upload-url",
-                    method="POST",
-                    body={
-                        "jobId": self.job_id,
-                        "runtimeId": self.runtime_id,
-                        "executionId": self.execution_id,
-                        "evidenceId": evidence_id,
-                        "contentType": "image/jpeg",
-                    },
-                )
-                upload_request = urllib.request.Request(
-                    str(ticket["uploadUrl"]),
-                    data=image,
-                    headers={"Content-Type": "image/jpeg"},
-                    method="PUT",
-                )
-                with urllib.request.urlopen(upload_request, timeout=20.0) as response:
-                    if not 200 <= response.status < 300:
-                        raise RuntimeError(f"R2 upload returned HTTP {response.status}.")
-                object_key = str(ticket["objectKey"])
-                upload_status = "UPLOADED"
-            except Exception as exc:
-                upload_error = f"Image upload failed: {type(exc).__name__}."
-
-        record_message = message
-        if upload_error:
-            record_message = f"{message} {upload_error}" if message else upload_error
+        upload_status = "UPLOADED" if image is not None else "FAILED"
         metadata = {
             "jobId": self.job_id,
             "runtimeId": self.runtime_id,
@@ -80,13 +54,10 @@ class PatrolEvidenceUploader:
             "endpointName": endpoint_name,
             "category": category,
             "severity": severity,
-            "confidence": confidence,
-            "tiltDegrees": tilt_degrees,
             "observedAtUtc": observed_at_utc,
-            "waypoint": waypoint,
-            "objectKey": object_key,
             "uploadStatus": upload_status,
-            "message": record_message,
+            "imageBase64": base64.b64encode(image).decode("ascii") if image is not None else None,
+            "message": message,
             "notifyLibrarian": notify_librarian,
         }
         recorded = self._json_request(
@@ -94,11 +65,13 @@ class PatrolEvidenceUploader:
             method="POST",
             body=metadata,
         )
+        object_key = recorded.get("objectKey") if isinstance(recorded, dict) else None
+        recorded_status = recorded.get("uploadStatus") if isinstance(recorded, dict) else None
         return {
             "evidence_id": evidence_id,
             "object_key": object_key,
-            "upload_status": upload_status,
-            "upload_error": upload_error,
+            "upload_status": str(recorded_status or upload_status).upper(),
+            "upload_error": recorded.get("message") if isinstance(recorded, dict) else None,
             "recorded": isinstance(recorded, dict),
         }
 
@@ -109,7 +82,7 @@ class PatrolEvidenceUploader:
         if encoded is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=12.0) as response:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read(1024).decode("utf-8", errors="replace")

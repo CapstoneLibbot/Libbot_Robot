@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from hardware.barcode_scanner import BarcodeScanner
 from hardware.patrol_evidence import PatrolEvidenceUploader
@@ -74,15 +74,15 @@ class PatrolObstacleMonitor:
                 evidence_id = str(uuid.uuid4())
             if now - blocked_since >= self.BLOCKED_AFTER_SEC and not reported and now >= retry_at:
                 try:
-                    self._record_obstruction(evidence_id or str(uuid.uuid4()), state)
+                    self._record_obstruction(evidence_id or str(uuid.uuid4()))
                     reported = True
                     self.last_error = None
                 except Exception as exc:
-                    self.last_error = f"Patrol obstruction report failed ({type(exc).__name__})."
+                    self.last_error = f"Patrol obstruction report failed: {exc}"
                     retry_at = now + self.RETRY_INTERVAL_SEC
             self._stop.wait(self.POLL_INTERVAL_SEC)
 
-    def _record_obstruction(self, evidence_id: str, collision_state: Dict[str, Any]) -> None:
+    def _record_obstruction(self, evidence_id: str) -> None:
         observed_at = datetime.now(timezone.utc).isoformat()
         image: Optional[bytes] = None
         try:
@@ -94,12 +94,7 @@ class PatrolObstacleMonitor:
         except Exception:
             image = None
 
-        waypoint = {
-            "target": self.waypoint,
-            "current_pose": getattr(self.runtime_gateway, "pose", None),
-            "collision_monitor": collision_state,
-        }
-        self.uploader.upload_and_record(
+        result = self.uploader.upload_and_record(
             evidence_id=evidence_id,
             evidence_type="OBSERVATION",
             path_id=self.path_id,
@@ -108,10 +103,11 @@ class PatrolObstacleMonitor:
             category="OBSTACLE",
             severity="HIGH",
             endpoint_id=self._endpoint_id(self.waypoint),
-            waypoint=waypoint,
             message="Robot gặp vật cản liên tục hơn 30 giây khi tuần tra; Nav2 đang dừng hoặc tiếp cận an toàn.",
             notify_librarian=True,
         )
+        if result.get("upload_status") != "UPLOADED":
+            raise RuntimeError(str(result.get("upload_error") or "Patrol image was not stored in R2."))
 
     @staticmethod
     def _endpoint_id(waypoint: Any) -> Optional[str]:
