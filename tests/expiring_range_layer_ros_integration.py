@@ -33,7 +33,7 @@ expiry_test:
       enabled: true
       topics: [/test_sonar]
       input_sensor_type: VARIABLE
-      observation_timeout: 3.0
+      observation_timeout: 5.0
       clear_on_max_reading: true
       clear_threshold: 0.2
       mark_threshold: 0.8
@@ -102,13 +102,13 @@ def main():
                 return max(grid.data[j * grid.info.width + i]
                            for i in range(ix - 1, ix + 2) for j in range(iy - 1, iy + 2))
 
-            run(0, 0.7, 5)
+            run(0, 0.7, 7)
             assert cost(0.7, 0) >= 80
             run(math.pi / 2, 1.3, 1)
             assert cost(0.7, 0) >= 80 and cost(0, 1.3) >= 80
-            run(math.pi / 2, 1.3, 5)
+            run(math.pi / 2, 1.3, 7)
             assert cost(0.7, 0) < 80 and cost(0, 1.3) >= 80
-            run(math.pi / 2, 1.3, 5, publish=False)
+            run(math.pi / 2, 1.3, 7, publish=False)
             assert cost(0, 1.3) >= 80, "missing stream should pause expiry"
             print("PASS: old observation expired, current observation and missing-stream state retained")
         finally:

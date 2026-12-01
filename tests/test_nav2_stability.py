@@ -578,7 +578,7 @@ class Nav2ConfigurationTests(unittest.TestCase):
                 )
                 self.assertEqual(layer["plugin"], expected_plugin)
                 if costmap_name == "global_costmap":
-                    self.assertEqual(layer["observation_timeout"], 10.0)
+                    self.assertEqual(layer["observation_timeout"], 5.0)
                 self.assertTrue(layer["enabled"])
                 self.assertEqual(layer["topics"], expected_topics)
                 self.assertEqual(layer["input_sensor_type"], "VARIABLE")
