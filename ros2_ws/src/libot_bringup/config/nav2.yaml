@@ -302,7 +302,7 @@ global_costmap:
           obstacle_max_range: 2.5
           obstacle_min_range: 0.05
       range_layer:
-        plugin: nav2_costmap_2d::RangeSensorLayer
+        plugin: libot_range_layer::ExpiringRangeLayer
         enabled: true
         topics:
         - /range/front
@@ -310,6 +310,7 @@ global_costmap:
         - /range/right
         - /range/rear
         input_sensor_type: VARIABLE
+        observation_timeout: 10.0
         clear_on_max_reading: true
         clear_threshold: 0.2
         mark_threshold: 0.8

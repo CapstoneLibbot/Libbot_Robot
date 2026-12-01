@@ -571,9 +571,14 @@ class Nav2ConfigurationTests(unittest.TestCase):
                 params = config[costmap_name][costmap_name]["ros__parameters"]
                 self.assertEqual(params["plugins"], plugins)
                 layer = params["range_layer"]
-                self.assertEqual(
-                    layer["plugin"], "nav2_costmap_2d::RangeSensorLayer"
+                expected_plugin = (
+                    "libot_range_layer::ExpiringRangeLayer"
+                    if costmap_name == "global_costmap"
+                    else "nav2_costmap_2d::RangeSensorLayer"
                 )
+                self.assertEqual(layer["plugin"], expected_plugin)
+                if costmap_name == "global_costmap":
+                    self.assertEqual(layer["observation_timeout"], 10.0)
                 self.assertTrue(layer["enabled"])
                 self.assertEqual(layer["topics"], expected_topics)
                 self.assertEqual(layer["input_sensor_type"], "VARIABLE")
