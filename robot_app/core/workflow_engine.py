@@ -425,11 +425,11 @@ class WorkflowEngine:
             result["status"] = "cancelled"
             result["error"] = "LOW_BATTERY: job interrupted at a safe step boundary."
         completion_reported = False
-        should_return_to_park = True
-        if result.get("status") == "ok":
+        should_return_to_park = result.get("status") in {"ok", "error"}
+        if should_return_to_park:
             idle_wait_event = self._prepare_for_next_task_wait(execution_id)
-            # The configured workflow has finished at the destination. Report that now so
-            # the mobile app can open its feedback screen before the idle grace period.
+            # Report the terminal job state before the idle grace period so the UI can
+            # update immediately while the robot stays available for another task.
             completion_reported = self._report_completion(task_id, execution_id, result)
             if idle_wait_event is not None:
                 should_return_to_park = self._wait_for_next_task(execution_id, idle_wait_event, result)
@@ -505,7 +505,7 @@ class WorkflowEngine:
         return not task_received
 
     def _return_to_wait_point(self, execution_id: str, workflow_result: Dict[str, Any]) -> None:
-        if workflow_result.get("status") != "ok":
+        if workflow_result.get("status") not in {"ok", "error"}:
             return
         with self.lock:
             execution = dict(self.executions.get(execution_id, {}))
