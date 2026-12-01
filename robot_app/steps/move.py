@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -327,7 +328,12 @@ class MoveStep(BaseStep):
                 from hardware.patrol_detection import PatrolDetectionReporter
                 patrol_reporter = PatrolDetectionReporter(
                     scanner_device=str(detector_config.get("device") or ""),
-                    backend_base_url=str(context.get("backend_base_url") or ""),
+                    backend_base_url=str(
+                        os.getenv("LIBOT_BACKEND_URL")
+                        or self.config.get("backend_base_url")
+                        or context.get("backend_base_url")
+                        or ""
+                    ).strip().rstrip("/"),
                     job_id=str(context.get("job_id") or context.get("task_id") or ""),
                     execution_id=str(context.get("execution_id") or ""),
                     path_id=str(resolved_goal.get("path_id")),
