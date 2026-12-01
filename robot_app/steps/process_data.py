@@ -241,7 +241,8 @@ class ProcessDataStep(BaseStep):
         captured_at = datetime.now(timezone.utc).isoformat()
         image: Optional[bytes] = None
         message = None
-        if str(values.get("move_status", "")).upper() == "COMPLETED":
+        move_status = values.get("move_status") or context.get("move_status")
+        if str(move_status or "").upper() == "COMPLETED":
             try:
                 capture = scanner.patrol_command("capture", timeout_sec=10.0)
                 if capture.get("status") == "captured" and capture.get("image_base64"):
@@ -251,7 +252,7 @@ class ProcessDataStep(BaseStep):
             except (OSError, ValueError, TypeError) as exc:
                 message = f"Endpoint camera capture failed ({type(exc).__name__})."
         else:
-            message = str(values.get("move_status") or "Robot did not reach the endpoint.")
+            message = str(move_status or "Robot did not reach the endpoint.")
 
         uploader = PatrolEvidenceUploader(
             base_url, job_id, runtime_id, execution_id, timeout_sec=self.timeout_sec,
