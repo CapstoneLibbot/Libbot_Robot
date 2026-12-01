@@ -51,6 +51,7 @@ class RobotRuntimeGateway:
     }
 
     BATTERY_TIMEOUT_SEC = 3.0
+    BATTERY_REPORT_INTERVAL_SEC = 60.0
     STM32_ACK_TIMEOUT_SEC = 0.15
     STM32_ERROR_STATUS_PREFIXES = ("UART_TX_ERROR,", "MCU_ERROR,")
     MANUAL_WHEEL_L_PLUS_W_M = 0.30
@@ -105,6 +106,8 @@ class RobotRuntimeGateway:
         self.twist = {"linearX": 0.0, "linearY": 0.0, "angularZ": 0.0}
         self.battery: Optional[float] = None
         self._last_battery_monotonic: Optional[float] = None
+        self._last_battery_report_monotonic: Optional[float] = None
+        self._last_reported_battery_valid = False
         self.localization_state = "UNLOCALIZED"
         self.navigation_mode_state = "STOPPED"
         self.navigation_state = "IDLE"
@@ -2713,6 +2716,14 @@ class RobotRuntimeGateway:
 
     def _post_telemetry(self) -> None:
         with self._lock:
+            now = time.monotonic()
+            battery = self._battery_for_telemetry(now)
+            report_battery = (
+                self._last_battery_report_monotonic is None
+                or now - self._last_battery_report_monotonic >= self.BATTERY_REPORT_INTERVAL_SEC
+                or (battery is None and self._last_reported_battery_valid)
+                or (battery is not None and not self._last_reported_battery_valid)
+            )
             mapping_active = self._mapping_process is not None and self._mapping_process.poll() is None
             if not mapping_active and self._autonomous_mapping_active:
                 self._autonomous_mapping_active = False
@@ -2736,7 +2747,7 @@ class RobotRuntimeGateway:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "pose": dict(self.pose),
                 "twist": dict(self.twist),
-                "battery": self._battery_for_telemetry(),
+                "batteryUpdated": report_battery,
                 "localizationState": self.localization_state,
                 "navigationState": self.navigation_state,
                 "activeGoalId": self.active_goal_id,
@@ -2754,6 +2765,8 @@ class RobotRuntimeGateway:
                 "navigationModeState": self.navigation_mode_state,
                 "activeMapId": self._active_map_id,
             }
+            if report_battery:
+                payload["battery"] = battery
         body = json.dumps(payload).encode("utf-8")
         req = request.Request(
             f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/telemetry",
@@ -2763,6 +2776,9 @@ class RobotRuntimeGateway:
         )
         with request.urlopen(req, timeout=2.0):
             pass
+        if report_battery:
+            self._last_battery_report_monotonic = now
+            self._last_reported_battery_valid = battery is not None
 
     def _publish_stop(self) -> None:
         if self._stop_pub is None:
