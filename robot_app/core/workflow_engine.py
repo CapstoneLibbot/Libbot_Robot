@@ -311,6 +311,11 @@ class WorkflowEngine:
             failed_step = failed_step or "workflow_transition_limit"
             failure_message = failure_message or "Workflow transition limit was reached."
 
+        # A failed move, cancellation, or transition limit can leave the shelf
+        # detector active before the final QR scan gets a chance to stop it.
+        from hardware.inventory_detection import finish_inventory_detection
+        finish_inventory_detection(self.context, sweep_completed=False)
+
         low_battery_preempted = execution_id is not None and self._is_low_battery_preempt_requested(execution_id)
         cancelled = execution_id is not None and self._is_cancelled(execution_id)
         return {
@@ -1190,6 +1195,13 @@ class WorkflowEngine:
             else:
                 enriched.setdefault("device", scanner.get("device", enriched.get("sensor", "camera")))
             enriched.setdefault("timeout_sec", scanner.get("timeout_sec", 5))
+            if enriched.get("_inventory_shelf_scan"):
+                enriched["_inventory_visual_detector"] = {
+                    "device": scanner.get("device"),
+                    "threshold": scanner.get("patrol_threshold", 0.70),
+                    "backend_base_url": (self.settings.get("backend", {}).get("base_url")
+                                         or self.settings.get("runtime", {}).get("backend_url")),
+                }
 
         if step_type == "MOVE" and enriched.get("scan_while_moving"):
             scanner = hardware.get("scanner", {})
