@@ -12,9 +12,10 @@ from hardware.patrol_evidence import PatrolEvidenceUploader
 
 
 class PatrolObstacleMonitor:
-    """Reports a continuous Nav2 collision-monitor stop/approach episode during patrol."""
+    """Reports a continuous Nav2 STOP episode during patrol."""
 
     BLOCKED_AFTER_SEC = 30.0
+    STOP_ACTION_TYPE = 1
     POLL_INTERVAL_SEC = 0.2
     RETRY_INTERVAL_SEC = 10.0
 
@@ -31,7 +32,9 @@ class PatrolObstacleMonitor:
         runtime_gateway: Any,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
-        self.uploader = PatrolEvidenceUploader(backend_base_url, job_id, runtime_id, execution_id)
+        self.uploader = PatrolEvidenceUploader(
+            backend_base_url, job_id, runtime_id, execution_id, timeout_sec=55.0,
+        )
         self.job_id = job_id
         self.path_id = path_id
         self.waypoint = waypoint
@@ -61,7 +64,7 @@ class PatrolObstacleMonitor:
         while not self._stop.is_set():
             state = self.runtime_gateway.get_collision_monitor_state()
             now = time.monotonic()
-            if not state.get("active"):
+            if not state.get("active") or state.get("action_type") != self.STOP_ACTION_TYPE:
                 blocked_since = None
                 reported = False
                 evidence_id = None
