@@ -4,6 +4,9 @@ import json
 import hashlib
 import math
 import os
+import base64
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from urllib import parse, request
 from urllib.error import HTTPError
@@ -147,6 +150,8 @@ class ProcessDataStep(BaseStep):
                         "observation": payload.get("observation"),
                     },
                 )
+            elif self.operation == "CAPTURE_PATROL_ENDPOINT":
+                data = self._capture_patrol_endpoint(payload, runtime_id, base_url, context)
             elif self.operation == "FINALIZE_PATROL":
                 self._require_base_url(base_url)
                 data = self._json_request(
@@ -195,6 +200,95 @@ class ProcessDataStep(BaseStep):
         result = {"status": "processed", "type": "PROCESS_DATA", "action": self.operation, "data": data, **action_metadata}
         context.set("processed_data", result)
         return result
+
+    def _capture_patrol_endpoint(
+        self,
+        payload: Any,
+        runtime_id: str,
+        base_url: str,
+        context: RobotContext,
+    ) -> Dict[str, Any]:
+        values = payload if isinstance(payload, dict) else {}
+        job_id = str(values.get("job_id") or context.get("job_id") or context.get("task_id") or "")
+        execution_id = str(values.get("execution_id") or context.get("execution_id") or "")
+        path_id = str(values.get("path_id") or "")
+        endpoint_id = str(values.get("endpoint_id") or "")
+        endpoint_name = str(values.get("endpoint_name") or "")
+        evidence_id = str(uuid.uuid4())
+        waypoint = values.get("waypoint")
+        if runtime_id == "sim":
+            self._require_base_url(base_url)
+            result = self._json_request(
+                f"{base_url}/api/workflow-data/patrol/captures/simulation",
+                method="POST",
+                body={
+                    "jobId": job_id,
+                    "executionId": execution_id,
+                    "pathId": path_id,
+                    "evidenceId": evidence_id,
+                    "endpointId": endpoint_id,
+                    "endpointName": endpoint_name,
+                },
+            )
+            return {"capture_status": "SIMULATED", "evidence_id": evidence_id, **(result if isinstance(result, dict) else {})}
+
+        self._require_base_url(base_url)
+        from hardware.barcode_scanner import BarcodeScanner
+        from hardware.patrol_evidence import PatrolEvidenceUploader
+
+        detector = self.config.get("_patrol_capture")
+        detector = detector if isinstance(detector, dict) else {}
+        scanner = BarcodeScanner({"device": detector.get("device") or self.config.get("device")})
+        captured_at = datetime.now(timezone.utc).isoformat()
+        image: Optional[bytes] = None
+        category = None
+        confidence = None
+        tilt_degrees = None
+        message = None
+        if str(values.get("move_status", "")).upper() == "COMPLETED":
+            try:
+                capture = scanner.patrol_command("patrol_inspect", timeout_sec=45.0)
+                if capture.get("status") == "captured" and capture.get("image_base64"):
+                    image = base64.b64decode(str(capture["image_base64"]), validate=True)
+                    captured_at = str(capture.get("observed_at_utc") or captured_at)
+                    detection = capture.get("detection")
+                    if isinstance(detection, dict):
+                        category = "LEANING_BOOK_PRESENT"
+                        confidence = float(detection.get("confidence", 0))
+                        tilt_degrees = float(detection.get("tilt_degrees", 0))
+                else:
+                    message = str(capture.get("message") or "Camera did not return a JPEG frame.")
+            except (OSError, ValueError, TypeError) as exc:
+                message = f"Endpoint camera capture failed ({type(exc).__name__})."
+        else:
+            message = str(values.get("move_status") or "Robot did not reach the endpoint.")
+
+        uploader = PatrolEvidenceUploader(base_url, job_id, runtime_id, execution_id)
+        upload = uploader.upload_and_record(
+            evidence_id=evidence_id,
+            evidence_type="ENDPOINT_CAPTURE",
+            path_id=path_id,
+            image=image,
+            observed_at_utc=captured_at,
+            category=category,
+            severity="MEDIUM" if category else None,
+            confidence=confidence,
+            tilt_degrees=tilt_degrees,
+            endpoint_id=endpoint_id,
+            endpoint_name=endpoint_name,
+            waypoint=waypoint,
+            message=message,
+            notify_librarian=category is not None,
+        )
+        capture_status = "CAPTURED" if upload.get("upload_status") == "UPLOADED" else "FAILED"
+        return {
+            "capture_status": capture_status,
+            "evidence_id": evidence_id,
+            "endpoint_id": endpoint_id,
+            "object_key": upload.get("object_key"),
+            "category": category,
+            "message": message or upload.get("upload_error"),
+        }
 
     def _json_request(self, url: str, method: str = "GET", body: Any = None) -> Any:
         payload = None if body is None else json.dumps(body).encode("utf-8")

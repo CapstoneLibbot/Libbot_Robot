@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import json
+import base64
 import threading
 import time
 from typing import Any, Dict, Optional
-from urllib import request
 
 from hardware.barcode_scanner import BarcodeScanner
 
@@ -83,16 +82,12 @@ class PatrolDetectionReporter:
                     self._stop.wait(0.2)
                     continue
                 payload = {
-                    "jobId": self.job_id,
-                    "runtimeId": "real",
-                    "executionId": self.execution_id,
-                    "pathId": self.path_id,
-                    "observationId": detection.get("observation_id"),
+                    "evidence_id": detection.get("observation_id"),
+                    "category": detection.get("category", "LEANING_BOOK_PRESENT"),
                     "confidence": detection.get("confidence"),
-                    "tiltDegrees": detection.get("tilt_degrees"),
-                    "observedAtUtc": detection.get("observed_at_utc"),
-                    "waypoint": self.waypoint,
-                    "imageBase64": detection.get("image_base64"),
+                    "tilt_degrees": detection.get("tilt_degrees"),
+                    "observed_at_utc": detection.get("observed_at_utc"),
+                    "image_base64": detection.get("image_base64"),
                 }
                 self._post_detection(payload)
                 self.scanner.patrol_command("patrol_detection_ack", observation_id=detection.get("observation_id"))
@@ -102,14 +97,21 @@ class PatrolDetectionReporter:
                 self._stop.wait(0.5)
 
     def _post_detection(self, payload: Dict[str, Any]) -> None:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        req = request.Request(
-            f"{self.backend_base_url}/api/workflow-data/patrol/evidence",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        from hardware.patrol_evidence import PatrolEvidenceUploader
+
+        image = base64.b64decode(str(payload.get("image_base64") or ""), validate=True)
+        uploader = PatrolEvidenceUploader(self.backend_base_url, self.job_id, "real", self.execution_id)
+        uploader.upload_and_record(
+            evidence_id=str(payload.get("evidence_id") or ""),
+            evidence_type="OBSERVATION",
+            path_id=self.path_id,
+            image=image,
+            observed_at_utc=str(payload.get("observed_at_utc") or ""),
+            category=str(payload.get("category") or "LEANING_BOOK_PRESENT"),
+            severity="MEDIUM",
+            confidence=float(payload.get("confidence") or 0),
+            tilt_degrees=float(payload.get("tilt_degrees") or 0),
+            waypoint=self.waypoint,
+            notify_librarian=True,
         )
-        with request.urlopen(req, timeout=12.0) as response:
-            if not 200 <= response.status < 300:
-                raise RuntimeError(f"Patrol evidence API returned HTTP {response.status}.")
 

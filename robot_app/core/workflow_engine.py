@@ -113,7 +113,7 @@ class WorkflowEngine:
         with self.lock:
             self.context.set_step_result(step.name, result)
         step_type = str(step.step_type).upper()
-        succeeded = self._result_succeeded(step_type, result)
+        succeeded = self._result_succeeded(step_type, result, configuration)
         finished_at = datetime.now(timezone.utc).isoformat()
         error = None if succeeded else str(result.get("message") or result.get("error") or "Step failed.") if isinstance(result, dict) else "Step failed."
         return {
@@ -133,11 +133,14 @@ class WorkflowEngine:
         }
 
     @staticmethod
-    def _result_succeeded(step_type: str, result: Any) -> bool:
+    def _result_succeeded(step_type: str, result: Any, configuration: Optional[Dict[str, Any]] = None) -> bool:
         if not isinstance(result, dict):
             return True
         if step_type == "MOVE":
-            return result.get("status") == "ok" and result.get("move_status") == "COMPLETED"
+            may_continue = bool((configuration or {}).get("continue_on_failure"))
+            return result.get("status") == "ok" and (
+                result.get("move_status") == "COMPLETED" or may_continue
+            )
         if step_type == "SCAN":
             return result.get("status") == "scanned"
         if step_type == "END":
@@ -168,9 +171,11 @@ class WorkflowEngine:
         result = step_result.get("result", {})
 
         if step_type == "MOVE":
+            params = step_def.get("params", step_def) if isinstance(step_def, dict) else {}
+            may_continue = isinstance(params, dict) and bool(params.get("continue_on_failure"))
             return (
                 result.get("status") == "ok"
-                and result.get("move_status") == "COMPLETED"
+                and (result.get("move_status") == "COMPLETED" or may_continue)
             )
 
         if step_type == "SCAN":
@@ -1209,6 +1214,9 @@ class WorkflowEngine:
                 "device": scanner.get("device"),
                 "threshold": scanner.get("patrol_threshold", 0.70),
             }
+            backend = self.settings.get("backend", {}).get("base_url") or self.settings.get("runtime", {}).get("backend_url")
+            if backend:
+                enriched.setdefault("backend_base_url", backend)
 
         if step_type == "WAIT":
             motion_safety = hardware.get("motion_safety")
@@ -1227,5 +1235,12 @@ class WorkflowEngine:
             backend = self.settings.get("backend", {})
             if backend.get("base_url"):
                 enriched.setdefault("backend_base_url", backend["base_url"])
+            if str(enriched.get("action", enriched.get("operation", ""))).upper() == "CAPTURE_PATROL_ENDPOINT":
+                scanner = hardware.get("scanner", {})
+                enriched["_patrol_capture"] = {
+                    "device": scanner.get("device"),
+                    "threshold": scanner.get("patrol_threshold", 0.70),
+                }
+                enriched.setdefault("timeout_sec", 55)
 
         return enriched

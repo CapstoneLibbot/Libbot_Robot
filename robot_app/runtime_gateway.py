@@ -141,6 +141,9 @@ class RobotRuntimeGateway:
         self._last_scan_monotonic: Optional[float] = None
         self._last_odom_monotonic: Optional[float] = None
         self._last_scan_ros_stamp_ns: Optional[int] = None
+        self._collision_monitor_action_type = 0
+        self._collision_monitor_polygon_name = ""
+        self._collision_monitor_last_update: Optional[float] = None
         self._localization_attempt_start_stamp_ns = 0
         self._localization_attempt_id = 0
         self._auto_return_pending_attempt_id: Optional[int] = None
@@ -193,6 +196,7 @@ class RobotRuntimeGateway:
             import rclpy
             from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
             from nav2_msgs.action import NavigateToPose
+            from nav2_msgs.msg import CollisionMonitorState
             from nav2_msgs.srv import LoadMap, ManageLifecycleNodes
             from nav_msgs.msg import OccupancyGrid, Odometry, Path
             from rclpy.action import ActionClient
@@ -248,6 +252,12 @@ class RobotRuntimeGateway:
         )
         self._node.create_subscription(Odometry, "/odom", self._on_odom, 20)
         self._node.create_subscription(LaserScan, "/scan", self._on_scan, 10)
+        self._node.create_subscription(
+            CollisionMonitorState,
+            "/collision_monitor_state",
+            self._on_collision_monitor_state,
+            10,
+        )
         self._node.create_subscription(Path, "/plan", self._on_plan, 10)
         self._node.create_subscription(BatteryState, "/battery_state", self._on_battery, 10)
         self._node.create_subscription(String, "/libot/patrol_observation", self._on_patrol_observation, 10)
@@ -2554,6 +2564,27 @@ class RobotRuntimeGateway:
                 if stamp is not None else None
             )
             self._localization_condition.notify_all()
+
+    def get_collision_monitor_state(self) -> Dict[str, Any]:
+        """Return a fresh Nav2 collision state; STOP and APPROACH mean an obstruction is active."""
+        with self._lock:
+            updated = self._collision_monitor_last_update
+            age = None if updated is None else max(0.0, time.monotonic() - updated)
+            action_type = self._collision_monitor_action_type
+            fresh = age is not None and age <= 1.0
+            return {
+                "active": fresh and action_type in (1, 3),
+                "action_type": action_type,
+                "polygon_name": self._collision_monitor_polygon_name,
+                "age_seconds": age,
+                "fresh": fresh,
+            }
+
+    def _on_collision_monitor_state(self, message: Any) -> None:
+        with self._lock:
+            self._collision_monitor_action_type = int(getattr(message, "action_type", 0))
+            self._collision_monitor_polygon_name = str(getattr(message, "polygon_name", ""))
+            self._collision_monitor_last_update = time.monotonic()
 
     def _update_pose_from_tf(self) -> None:
         pose = self._lookup_map_pose()

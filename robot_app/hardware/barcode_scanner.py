@@ -88,7 +88,8 @@ class BarcodeScanner:
     def patrol_command(self, command: str, **values: Any) -> Dict[str, Any]:
         if not str(self.device or "").startswith("imx500-tcp://"):
             return {"status": "error", "message": "Patrol detection requires the IMX500 TCP camera service."}
-        return self._send_imx500_tcp_command({"command": command, **values}, timeout_sec=4.0, max_response_bytes=8 * 1024 * 1024)
+        timeout_sec = float(values.pop("timeout_sec", 4.0))
+        return self._send_imx500_tcp_command({"command": command, **values}, timeout_sec=timeout_sec, max_response_bytes=8 * 1024 * 1024)
 
     def _scan_imx500_tcp(
         self,

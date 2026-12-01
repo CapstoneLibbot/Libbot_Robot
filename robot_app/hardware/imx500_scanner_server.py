@@ -174,6 +174,22 @@ class CameraFrames:
         sequence, _, jpeg = self.wait_for_frame(timeout=5.0)
         return {"status": "captured", "sequence": sequence, "image_base64": base64.b64encode(jpeg).decode("ascii")}
 
+    def inspect_patrol_frame(self) -> dict[str, Any]:
+        sequence, _, jpeg = self.wait_for_frame(timeout=5.0)
+        api_key = os.getenv("ROBOFLOW_API_KEY")
+        if not api_key:
+            return {"status": "error", "message": "ROBOFLOW_API_KEY is not configured."}
+        from hardware.roboflow_patrol import create_client, detect_leaning_book
+
+        detection = detect_leaning_book(create_client(api_key), jpeg, self.patrol_threshold)
+        return {
+            "status": "captured",
+            "sequence": sequence,
+            "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+            "image_base64": base64.b64encode(jpeg).decode("ascii"),
+            "detection": detection,
+        }
+
     def scan(
         self,
         timeout_sec: float,
@@ -340,6 +356,8 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = camera.acknowledge_patrol_detection(str(payload.get("observation_id", "")))
             elif payload.get("command") == "capture":
                 response = camera.capture()
+            elif payload.get("command") == "patrol_inspect":
+                response = camera.inspect_patrol_frame()
             elif payload.get("command") == "scan":
                 try:
                     timeout_sec = min(max(float(payload.get("timeout_sec", 5)), 0.0), 120.0)

@@ -319,6 +319,8 @@ class MoveStep(BaseStep):
         }
         capture_started = False
         patrol_reporter = None
+        patrol_obstacle_monitor = None
+        patrol_obstacle_start_error = None
         patrol_detector_error = None
         detector_config = self.config.get("_patrol_detector")
         if self.scan_while_moving and isinstance(detector_config, dict) \
@@ -344,6 +346,30 @@ class MoveStep(BaseStep):
                     patrol_detector_error = patrol_reporter.last_error
             except Exception as exc:
                 patrol_detector_error = f"Could not start patrol leaning-book detection: {exc}"
+        if self.scan_while_moving and isinstance(detector_config, dict) \
+                and str(context.get("runtime_id", "real")).lower() == "real" \
+                and resolved_goal.get("path_id") and self.runtime_gateway is not None \
+                and callable(getattr(self.runtime_gateway, "get_collision_monitor_state", None)):
+            try:
+                from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
+                patrol_obstacle_monitor = PatrolObstacleMonitor(
+                    scanner_device=str(detector_config.get("device") or ""),
+                    backend_base_url=str(
+                        os.getenv("LIBOT_BACKEND_URL")
+                        or self.config.get("backend_base_url")
+                        or context.get("backend_base_url")
+                        or ""
+                    ).strip().rstrip("/"),
+                    job_id=str(context.get("job_id") or context.get("task_id") or ""),
+                    runtime_id=str(context.get("runtime_id") or "real"),
+                    execution_id=str(context.get("execution_id") or ""),
+                    path_id=str(resolved_goal.get("path_id")),
+                    waypoint=requested_target,
+                    runtime_gateway=self.runtime_gateway,
+                )
+                patrol_obstacle_monitor.start()
+            except Exception as exc:
+                patrol_obstacle_start_error = f"Could not start patrol obstacle reporting ({type(exc).__name__})."
         if self.scan_while_moving and self.runtime_gateway is not None:
             begin_capture = getattr(self.runtime_gateway, "begin_patrol_capture", None)
             if callable(begin_capture):
@@ -356,6 +382,8 @@ class MoveStep(BaseStep):
             if patrol_reporter is not None:
                 patrol_reporter.stop()
                 patrol_detector_error = patrol_reporter.last_error or patrol_detector_error
+            if patrol_obstacle_monitor is not None:
+                patrol_obstacle_monitor.stop()
             if capture_started:
                 finish_capture = getattr(self.runtime_gateway, "finish_patrol_capture", None)
                 if callable(finish_capture):
@@ -401,7 +429,7 @@ class MoveStep(BaseStep):
             context.set("current_pose", final_pose)
 
         result = {
-            "status": "ok" if move_status == "COMPLETED" else "error",
+            "status": "ok" if move_status == "COMPLETED" or self.config.get("continue_on_failure") else "error",
             "type": "MOVE",
             "move_status": move_status,
             "target": requested_target,
@@ -422,6 +450,11 @@ class MoveStep(BaseStep):
             result["patrol_detection_error"] = patrol_detector_error
             result["status"] = "error"
             result["message"] = patrol_detector_error
+        obstacle_reporting_error = patrol_obstacle_start_error or (
+            patrol_obstacle_monitor.last_error if patrol_obstacle_monitor is not None else None
+        )
+        if obstacle_reporting_error:
+            result["patrol_obstacle_reporting_error"] = obstacle_reporting_error
         if message and not patrol_detector_error:
             result["message"] = message
         return result
