@@ -144,6 +144,9 @@ class RobotRuntimeGateway:
         self._collision_monitor_action_type = 0
         self._collision_monitor_polygon_name = ""
         self._collision_monitor_last_update: Optional[float] = None
+        self._patrol_range_samples: Dict[str, tuple[float, float, float]] = {}
+        self._patrol_command = (0.0, 0.0, 0.0)
+        self._patrol_command_at: Optional[float] = None
         self._localization_attempt_start_stamp_ns = 0
         self._localization_attempt_id = 0
         self._auto_return_pending_attempt_id: Optional[int] = None
@@ -203,7 +206,7 @@ class RobotRuntimeGateway:
             from rclpy.executors import MultiThreadedExecutor
             from rclpy.parameter import Parameter
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-            from sensor_msgs.msg import LaserScan
+            from sensor_msgs.msg import LaserScan, Range
             from sensor_msgs.msg import BatteryState
             from std_msgs.msg import String
             from std_srvs.srv import Empty
@@ -252,6 +255,12 @@ class RobotRuntimeGateway:
         )
         self._node.create_subscription(Odometry, "/odom", self._on_odom, 20)
         self._node.create_subscription(LaserScan, "/scan", self._on_scan, 10)
+        for direction in ("front", "rear", "left", "right"):
+            self._node.create_subscription(
+                Range, f"/range_limited/{direction}",
+                lambda msg, direction=direction: self._on_patrol_range(direction, msg), 10,
+            )
+        self._node.create_subscription(Twist, "/cmd_vel_nav", self._on_patrol_command, 10)
         self._node.create_subscription(
             CollisionMonitorState,
             "/collision_monitor_state",
@@ -2564,6 +2573,64 @@ class RobotRuntimeGateway:
                 if stamp is not None else None
             )
             self._localization_condition.notify_all()
+
+    def _on_patrol_range(self, direction: str, message: Any) -> None:
+        with self._lock:
+            self._patrol_range_samples[direction] = (
+                float(message.range), float(message.min_range), time.monotonic(),
+            )
+
+    def _on_patrol_command(self, message: Any) -> None:
+        command = (float(message.linear.x), float(message.linear.y), float(message.angular.z))
+        if all(math.isfinite(value) for value in command) and any(abs(v) > 0.02 for v in command):
+            with self._lock:
+                self._patrol_command = command
+                self._patrol_command_at = time.monotonic()
+
+    def get_patrol_obstacle_state(self, directions: Optional[tuple[str, ...]] = None) -> Dict[str, Any]:
+        """Read fresh sonars in the motion direction, or the latched blocked directions."""
+        now = time.monotonic()
+        with self._lock:
+            if directions is None:
+                if self._patrol_command_at is None or now - self._patrol_command_at > 2.0:
+                    # A blocked controller may never emit a nonzero command.
+                    # Patrols normally advance forward, so keep checking front.
+                    vx, vy, wz = (1.0, 0.0, 0.0)
+                else:
+                    vx, vy, wz = self._patrol_command
+                selected = []
+                if vx > 0.02: selected.append("front")
+                if vx < -0.02: selected.append("rear")
+                if vy > 0.02: selected.append("left")
+                if vy < -0.02: selected.append("right")
+                if abs(wz) > 0.10: selected.extend(("front", "rear", "left", "right"))
+                directions = tuple(dict.fromkeys(selected))
+            samples = [self._patrol_range_samples.get(name) for name in directions]
+            fresh = bool(directions) and all(
+                sample is not None and now - sample[2] <= 1.0
+                and math.isfinite(sample[0]) and sample[0] >= sample[1]
+                for sample in samples
+            )
+            blocked = tuple(
+                name for name, sample in zip(directions, samples)
+                if sample is None or now - sample[2] > 1.0
+                or not math.isfinite(sample[0]) or sample[0] < sample[1]
+                or sample[0] < 0.5
+            )
+            confirmed = any(
+                sample is not None and now - sample[2] <= 1.0
+                and math.isfinite(sample[0]) and sample[1] <= sample[0] < 0.5
+                for sample in samples
+            )
+            stopped = (
+                self._last_odom_monotonic is not None
+                and now - self._last_odom_monotonic <= 1.0
+                and abs(self.twist["linearX"]) < 0.02
+                and abs(self.twist["linearY"]) < 0.02
+                and abs(self.twist["angularZ"]) < 0.05
+            )
+            return {"active": bool(blocked), "fresh": fresh, "confirmed": confirmed,
+                    "directions": blocked, "stopped": stopped}
 
     def get_collision_monitor_state(self) -> Dict[str, Any]:
         """Return a fresh Nav2 collision state; STOP and APPROACH mean an obstruction is active."""

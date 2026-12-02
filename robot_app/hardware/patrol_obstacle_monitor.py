@@ -12,9 +12,9 @@ from hardware.patrol_evidence import PatrolEvidenceUploader
 
 
 class PatrolObstacleMonitor:
-    """Reports a continuous Nav2 collision-monitor episode during patrol."""
+    """Stop a patrol for a directional sonar obstacle and report persistent blocks."""
 
-    BLOCKED_AFTER_SEC = 30.0
+    BLOCKED_AFTER_SEC = 10.0
     POLL_INTERVAL_SEC = 0.2
     RETRY_INTERVAL_SEC = 10.0
 
@@ -30,7 +30,6 @@ class PatrolObstacleMonitor:
         waypoint: Any,
         runtime_gateway: Any,
         on_blocked: Optional[Callable[[], bool]] = None,
-        ignore_active_until_clear: bool = False,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
@@ -41,8 +40,8 @@ class PatrolObstacleMonitor:
         self.waypoint = waypoint
         self.runtime_gateway = runtime_gateway
         self.on_blocked = on_blocked
-        self.ignore_active_until_clear = ignore_active_until_clear
         self._stop = threading.Event()
+        self._abort = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.interrupted_event = threading.Event()
         self.last_error: Optional[str] = None
@@ -56,73 +55,72 @@ class PatrolObstacleMonitor:
         self._thread.start()
 
     def stop(self) -> None:
-        # Stop polling after the current blocked episode clears or its 30-second
-        # evidence attempt finishes. This prevents MOVE from advancing the patrol
-        # before an already-active obstruction has had time to be reported.
+        # A canceled Nav2 goal must not be resumed while an obstacle remains.
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=self.BLOCKED_AFTER_SEC + 70.0)
+            self._thread.join()
+
+    def abort(self) -> None:
+        """Allow an operator's workflow cancellation to interrupt the wait."""
+        self._abort.set()
 
     def _run(self) -> None:
         blocked_since: Optional[float] = None
+        directions: Optional[tuple[str, ...]] = None
         reported = False
         evidence_id: Optional[str] = None
         retry_at = 0.0
         cancel_requested = False
-        while True:
-            state = self.runtime_gateway.get_collision_monitor_state()
+        next_cancel_at = 0.0
+        while not self._abort.is_set():
+            state = self.runtime_gateway.get_patrol_obstacle_state(directions)
             now = time.monotonic()
-            # RuntimeGateway marks both STOP and APPROACH as active. The robot's
-            # Collision Monitor is configured with APPROACH, so checking only
-            # the STOP action type would continually reset this timer.
-            if not state.get("active"):
+            if directions is None:
+                if state.get("active"):
+                    directions = tuple(state.get("directions") or ())
+                    evidence_id = str(uuid.uuid4())
+                else:
+                    if self._stop.is_set():
+                        return
+                    self._abort.wait(self.POLL_INTERVAL_SEC)
+                    continue
+            if self.on_blocked is not None and (not cancel_requested or not state.get("stopped")) \
+                    and now >= next_cancel_at:
+                try:
+                    accepted = bool(self.on_blocked())
+                    cancel_requested = cancel_requested or accepted
+                    next_cancel_at = now + 1.0
+                    if accepted:
+                        self.interrupted_event.set()
+                except Exception as exc:
+                    self.last_error = f"Could not pause navigation for patrol obstruction: {exc}"
+            if self._stop.is_set() and not cancel_requested:
+                return
+            if cancel_requested and state.get("stopped") and blocked_since is None:
+                blocked_since = now
+            waited = blocked_since is not None and now - blocked_since >= self.BLOCKED_AFTER_SEC
+            if waited and state.get("fresh") and not state.get("active"):
+                if self._stop.is_set():
+                    return
+                directions = None
                 blocked_since = None
                 reported = False
                 evidence_id = None
                 retry_at = 0.0
                 cancel_requested = False
-                self.ignore_active_until_clear = False
-                if self._stop.is_set():
-                    return
-                self._stop.wait(self.POLL_INTERVAL_SEC)
+                next_cancel_at = 0.0
+                self._abort.wait(self.POLL_INTERVAL_SEC)
                 continue
-
-            if self.ignore_active_until_clear:
-                if self._stop.is_set():
-                    return
-                self._stop.wait(self.POLL_INTERVAL_SEC)
-                continue
-
-            if blocked_since is None:
-                blocked_since = now
-                evidence_id = str(uuid.uuid4())
-            if self.on_blocked is not None and not cancel_requested:
-                try:
-                    cancel_requested = bool(self.on_blocked())
-                    if cancel_requested:
-                        self.interrupted_event.set()
-                except Exception as exc:
-                    self.last_error = f"Could not pause navigation for patrol obstruction: {exc}"
-            finish_requested = self._stop.is_set()
-            if now - blocked_since >= self.BLOCKED_AFTER_SEC and not reported \
-                    and (now >= retry_at or finish_requested):
+            confirmed = state.get("confirmed", state.get("fresh") and state.get("active"))
+            if waited and confirmed and not reported and now >= retry_at:
                 try:
                     self._record_obstruction(evidence_id or str(uuid.uuid4()))
                     reported = True
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = f"Patrol obstruction report failed: {exc}"
-                    if self._stop.is_set():
-                        return
                     retry_at = now + self.RETRY_INTERVAL_SEC
-                if self._stop.is_set():
-                    return
-            if self._stop.is_set() and reported:
-                return
-            if finish_requested:
-                time.sleep(self.POLL_INTERVAL_SEC)
-            else:
-                self._stop.wait(self.POLL_INTERVAL_SEC)
+            self._abort.wait(self.POLL_INTERVAL_SEC)
 
     def _record_obstruction(self, evidence_id: str) -> None:
         observed_at = datetime.now(timezone.utc).isoformat()
@@ -145,7 +143,7 @@ class PatrolObstacleMonitor:
             category="OBSTACLE",
             severity="HIGH",
             endpoint_id=self._endpoint_id(self.waypoint),
-            message="Robot gặp vật cản liên tục hơn 30 giây khi tuần tra; Nav2 đang dừng hoặc tiếp cận an toàn.",
+            message="Robot gặp vật cản trong 10 giây khi tuần tra và đang dừng chờ đường thông.",
             notify_librarian=True,
         )
         if result.get("upload_status") != "UPLOADED":

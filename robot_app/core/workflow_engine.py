@@ -1193,7 +1193,10 @@ class WorkflowEngine:
                                          or self.settings.get("runtime", {}).get("backend_url")),
                 }
 
-        if step_type == "MOVE" and enriched.get("scan_while_moving"):
+        if step_type == "MOVE" and (
+            enriched.get("scan_while_moving")
+            or str(enriched.get("speed_mode", enriched.get("speed", ""))).upper() == "PATROL"
+        ):
             scanner = hardware.get("scanner", {})
             enriched["_patrol_camera"] = {
                 "device": scanner.get("device"),
