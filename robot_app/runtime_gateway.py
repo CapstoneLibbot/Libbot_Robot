@@ -2704,7 +2704,19 @@ class RobotRuntimeGateway:
                 if not result.done() or result.result().status != GoalStatus.STATUS_SUCCEEDED:
                     return False
                 path = result.result().result.path
-                points = [(p.pose.position.x, p.pose.position.y) for p in path.poses]
+                if path.header.frame_id != "map" or len(path.poses) < 2:
+                    return False
+                start = self._tf_buffer.lookup_transform("map", "base_footprint", Time()).transform
+                q = start.rotation
+                start_yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                points = [(start.translation.x, start.translation.y, start_yaw)]
+                for pose in path.poses:
+                    q = pose.pose.orientation
+                    norm = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+                    if not math.isfinite(norm) or abs(norm - 1.0) > 0.01:
+                        return False
+                    yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                    points.append((pose.pose.position.x, pose.pose.position.y, yaw))
             finally:
                 executor.remove_node(node)
                 executor.shutdown(timeout_sec=1.0)

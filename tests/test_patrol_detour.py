@@ -1,3 +1,4 @@
+import math
 from types import SimpleNamespace as NS
 
 from hardware.patrol_detour import is_detour_safe
@@ -23,3 +24,12 @@ def test_detour_rejects_unknown_cells_and_missing_obstacle():
     path = [(0, 0), (0, -0.6), (1, -0.6), (1, 0)]
     assert not is_detour_safe(path, g, [(0.15, 0, 0, 0.3, 0.261799)])
     assert not is_detour_safe(path, grid(), [])
+
+
+def test_rectangle_allows_nearby_wall_but_rejects_unsafe_rotation():
+    g = grid()
+    g.data = [0] * len(g.data)
+    g.data[40 * 80 + 45] = 100  # cell center near (0.275, 0.025)
+    distant_sonar = [(1.0, 1.0, 0.0, 0.3, 0.1)]
+    assert is_detour_safe([(0, 0, 0), (0, -0.2, 0)], g, distant_sonar)
+    assert not is_detour_safe([(0, 0, 0), (0, 0, math.pi / 4)], g, distant_sonar)
