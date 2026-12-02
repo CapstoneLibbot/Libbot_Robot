@@ -2604,8 +2604,10 @@ class RobotRuntimeGateway:
     def get_patrol_obstacle_state(self, directions: Optional[tuple[str, ...]] = None,
                                   require_command: bool = False) -> Dict[str, Any]:
         """Read fresh sonars in the motion direction, or the latched blocked directions."""
+        from hardware.patrol_obstacle_geometry import sonar_intersects_motion
         now = time.monotonic()
         with self._lock:
+            evaluating_motion = directions is None
             if directions is None:
                 if self._patrol_command_at is None or now - self._patrol_command_at > 2.0:
                     if require_command and self._patrol_command_reset_at is not None \
@@ -2613,9 +2615,13 @@ class RobotRuntimeGateway:
                         return {"active": False, "fresh": False, "directions": ()}
                     # A blocked controller may never emit a nonzero command.
                     # Patrols normally advance forward, so keep checking front.
-                    vx, vy, wz = (1.0, 0.0, 0.0)
+                    vx, vy, wz = (0.15, 0.0, 0.0)
                 else:
                     vx, vy, wz = self._patrol_command
+                    # When Nav2 is stalled it may publish only zero velocity;
+                    # continue checking the forward sensor for a potential block.
+                    if abs(vx) <= 0.02 and abs(vy) <= 0.02 and abs(wz) <= 0.10:
+                        vx = 0.15
                 selected = []
                 if vx > 0.02: selected.append("front")
                 if vx < -0.02: selected.append("rear")
@@ -2629,16 +2635,40 @@ class RobotRuntimeGateway:
                 and math.isfinite(sample[0]) and sample[0] >= sample[1]
                 for sample in samples
             )
-            blocked = tuple(
-                name for name, sample in zip(directions, samples)
-                if sample is None or now - sample[2] > 1.0
-                or not math.isfinite(sample[0]) or sample[0] < sample[1]
-                or sample[0] < 0.5
-            )
+            blocked_names = []
+            confirmed_names = []
+            emergency = False
+            for name, sample in zip(directions, samples):
+                if sample is None or now - sample[2] > 1.0 \
+                        or not math.isfinite(sample[0]) or sample[0] < sample[1]:
+                    blocked_names.append(name)
+                    continue
+                if sample[0] >= 0.5:
+                    continue
+                relevant = True
+                if evaluating_motion:
+                    try:
+                        from rclpy.time import Time
+                        transform = self._tf_buffer.lookup_transform(
+                            "base_footprint", f"ultrasonic_{name}_link", Time()
+                        ).transform
+                        q = transform.rotation
+                        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y),
+                                         1 - 2 * (q.y * q.y + q.z * q.z))
+                        pose = (transform.translation.x, transform.translation.y, yaw)
+                        relevant = sonar_intersects_motion(pose, sample[0], (vx, vy, wz))
+                        if relevant and sonar_intersects_motion(pose, sample[0], (vx, vy, wz), horizon=0.5):
+                            emergency = True
+                    except Exception:
+                        # Missing TF must not make a nearby object disappear.
+                        relevant = True
+                        emergency = True
+                if relevant:
+                    blocked_names.append(name)
+                    confirmed_names.append(name)
+            blocked = tuple(blocked_names)
             confirmed = any(
-                sample is not None and now - sample[2] <= 1.0
-                and math.isfinite(sample[0]) and sample[1] <= sample[0] < 0.5
-                for sample in samples
+                name in confirmed_names for name in directions
             )
             stopped = (
                 self._last_odom_monotonic is not None
@@ -2648,7 +2678,7 @@ class RobotRuntimeGateway:
                 and abs(self.twist["angularZ"]) < 0.05
             )
             return {"active": bool(blocked), "fresh": fresh, "confirmed": confirmed,
-                    "directions": blocked, "stopped": stopped}
+                    "directions": blocked, "stopped": stopped, "emergency": emergency}
 
     def find_patrol_detour(self, target: Dict[str, Any], directions: tuple[str, ...]) -> Optional[Any]:
         """Compute a path without moving, then conservatively validate it against live data."""
@@ -2701,9 +2731,16 @@ class RobotRuntimeGateway:
                     return False
                 result = sent.result().get_result_async()
                 executor.spin_until_future_complete(result, timeout_sec=5.0)
-                if not result.done() or result.result().status != GoalStatus.STATUS_SUCCEEDED:
+                if not result.done():
                     return False
-                path = result.result().result.path
+                response = result.result()
+                if response.status != GoalStatus.STATUS_SUCCEEDED:
+                    code = getattr(response.result, "error_code", None)
+                    # Only a planner's explicit no-path result justifies a blocked report.
+                    blocked_codes = {getattr(ComputePathToPose.Result, name, None) for name in
+                                     ("NO_VALID_PATH", "GOAL_OCCUPIED", "START_OCCUPIED")}
+                    return None if code is not None and code in blocked_codes else False
+                path = response.result.path
                 if path.header.frame_id != "map" or len(path.poses) < 2:
                     return False
                 start = self._tf_buffer.lookup_transform("map", "base_footprint", Time()).transform

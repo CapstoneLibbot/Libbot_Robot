@@ -2,6 +2,9 @@ import base64
 import math
 import threading
 import time
+import sys
+import types
+from types import SimpleNamespace as NS
 
 from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
 from runtime_gateway import RobotRuntimeGateway
@@ -25,6 +28,9 @@ class FakeGateway:
         self.stopped = True
         self.queries = []
 
+    def find_patrol_detour(self, target, directions):
+        return None
+
     def get_patrol_obstacle_state(self, directions, require_command=False):
         self.queries.append(directions)
         return {"active": self.active, "fresh": self.fresh, "stopped": self.stopped,
@@ -38,6 +44,8 @@ def make_monitor(gateway):
         on_blocked=lambda: True,
     )
     m.BLOCKED_AFTER_SEC = 0.15
+    m.STALL_BEFORE_CHECK_SEC = 0.02
+    m.on_detour = lambda directions: None
     m.POLL_INTERVAL_SEC = 0.01
     return m
 
@@ -50,6 +58,7 @@ def test_persistent_sonar_reports_once_and_waits_for_clear():
     m.start()
     try:
         wait_for(m.interrupted_event.is_set)
+        m._stop.set()
         wait_for(lambda: len(reports) == 1)
         time.sleep(0.2)
         assert len(reports) == 1
@@ -106,10 +115,11 @@ def test_wait_starts_only_after_odometry_confirms_stop():
     m._record_obstruction = reports.append
     m.start()
     try:
-        wait_for(m.interrupted_event.is_set)
         time.sleep(0.22)
-        assert not reports
+        assert not reports and not m.interrupted_event.is_set()
         gateway.stopped = True
+        wait_for(m.interrupted_event.is_set)
+        m._stop.set()
         wait_for(lambda: len(reports) == 1)
     finally:
         m.abort()
@@ -217,6 +227,34 @@ def test_directional_ranges_use_latched_direction_and_reject_invalid():
     assert not gateway.get_patrol_obstacle_state(("front",))["fresh"]
 
 
+def test_nearby_wall_is_not_reported_unless_motion_sweeps_into_it(monkeypatch):
+    module = types.ModuleType("rclpy.time")
+    module.Time = lambda: None
+    monkeypatch.setitem(sys.modules, "rclpy", types.ModuleType("rclpy"))
+    monkeypatch.setitem(sys.modules, "rclpy.time", module)
+    gateway = RobotRuntimeGateway({})
+    now = time.monotonic()
+    gateway._last_odom_monotonic = now
+    gateway._patrol_command_at = now
+    gateway._patrol_command = (0.15, 0.0, 0.15)
+    gateway._patrol_range_samples = {
+        "front": (0.5, 0.02, now), "rear": (0.18, 0.02, now),
+        "left": (0.5, 0.02, now), "right": (0.5, 0.02, now),
+    }
+
+    class TF:
+        def lookup_transform(self, _target, source, _time):
+            assert source == "ultrasonic_rear_link"
+            return NS(transform=NS(translation=NS(x=-0.15, y=0),
+                                   rotation=NS(x=0, y=0, z=1, w=0)))
+
+    gateway._tf_buffer = TF()
+    assert not gateway.get_patrol_obstacle_state()["active"]
+    gateway._patrol_command = (0, 0, 0.5)
+    gateway._patrol_range_samples["rear"] = (0.07, 0.02, time.monotonic())
+    assert gateway.get_patrol_obstacle_state()["directions"] == ("rear",)
+
+
 def test_patrol_does_not_resubmit_goal_while_sonar_is_blocked(monkeypatch):
     gateway = FakeGateway()
     gateway.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
@@ -243,6 +281,7 @@ def test_patrol_does_not_resubmit_goal_while_sonar_is_blocked(monkeypatch):
 
     step.navigation = Navigation()
     monkeypatch.setattr(PatrolObstacleMonitor, "BLOCKED_AFTER_SEC", 0.15)
+    monkeypatch.setattr(PatrolObstacleMonitor, "STALL_BEFORE_CHECK_SEC", 0.02)
     monkeypatch.setattr(PatrolObstacleMonitor, "POLL_INTERVAL_SEC", 0.01)
     monkeypatch.setattr(PatrolObstacleMonitor, "_record_obstruction", lambda self, eid: reports.append(eid))
     results = []
@@ -305,8 +344,79 @@ def test_patrol_executes_exact_checked_detour(monkeypatch):
 
     step.navigation = Navigation()
     monkeypatch.setattr(PatrolObstacleMonitor, "BLOCKED_AFTER_SEC", 0.15)
+    monkeypatch.setattr(PatrolObstacleMonitor, "STALL_BEFORE_CHECK_SEC", 0.02)
     monkeypatch.setattr(PatrolObstacleMonitor, "POLL_INTERVAL_SEC", 0.01)
     monkeypatch.setattr(PatrolObstacleMonitor, "_record_obstruction", lambda self, eid: self._capture_complete.set())
     result = step.execute(context)
     assert result["move_status"] == "COMPLETED"
     assert calls == ["navigate", "follow_checked_path"]
+
+
+def test_moving_with_nearby_obstacle_does_not_cancel_or_report():
+    gateway = FakeGateway()
+    gateway.stopped = False
+    monitor = make_monitor(gateway)
+    reports = []
+    monitor._record_obstruction = reports.append
+    monitor.start()
+    try:
+        time.sleep(0.25)
+        assert not monitor.interrupted_event.is_set()
+        assert not reports
+    finally:
+        monitor.abort()
+        monitor.stop()
+
+
+def test_available_detour_is_used_before_waiting_or_reporting():
+    gateway = FakeGateway()
+    monitor = make_monitor(gateway)
+    path = object()
+    reports = []
+    monitor.on_detour = lambda directions: path
+    monitor._record_obstruction = reports.append
+    monitor.start()
+    try:
+        wait_for(monitor.interrupted_event.is_set)
+        monitor._stop.set()
+        wait_for(monitor.detour_event.is_set)
+        assert monitor.detour_path is path
+        assert not reports
+    finally:
+        monitor.abort()
+        monitor.stop()
+
+
+def test_unavailable_planner_does_not_falsely_report_blocked():
+    gateway = FakeGateway()
+    monitor = make_monitor(gateway)
+    monitor.on_detour = lambda directions: False
+    reports = []
+    monitor._record_obstruction = reports.append
+    monitor.start()
+    try:
+        wait_for(monitor.interrupted_event.is_set)
+        monitor._stop.set()
+        time.sleep(0.3)
+        assert monitor._thread.is_alive()
+        assert not reports
+    finally:
+        monitor.abort()
+        monitor.stop()
+
+
+def test_imminent_obstacle_interrupts_even_while_moving():
+    class Imminent(FakeGateway):
+        def get_patrol_obstacle_state(self, directions, require_command=False):
+            result = super().get_patrol_obstacle_state(directions, require_command)
+            result["emergency"] = True
+            return result
+    gateway = Imminent()
+    gateway.stopped = False
+    monitor = make_monitor(gateway)
+    monitor.start()
+    try:
+        wait_for(monitor.interrupted_event.is_set)
+    finally:
+        monitor.abort()
+        monitor.stop()

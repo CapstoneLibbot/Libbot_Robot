@@ -15,6 +15,7 @@ class PatrolObstacleMonitor:
     """Stop a patrol for a directional sonar obstacle and report persistent blocks."""
 
     BLOCKED_AFTER_SEC = 10.0
+    STALL_BEFORE_CHECK_SEC = 2.0
     POLL_INTERVAL_SEC = 0.2
     RETRY_INTERVAL_SEC = 10.0
     REPORT_ATTEMPTS = 3
@@ -75,6 +76,8 @@ class PatrolObstacleMonitor:
 
     def _run(self) -> None:
         blocked_since: Optional[float] = None
+        stall_since: Optional[float] = None
+        plan_blocked = False
         directions: Optional[tuple[str, ...]] = None
         reported = False
         evidence_id: Optional[str] = None
@@ -89,9 +92,23 @@ class PatrolObstacleMonitor:
             now = time.monotonic()
             if directions is None:
                 if state.get("active"):
+                    if state.get("fresh") and not state.get("stopped") and not state.get("emergency"):
+                        stall_since = None
+                        if self._stop.is_set():
+                            return
+                        self._abort.wait(self.POLL_INTERVAL_SEC)
+                        continue
+                    if state.get("fresh") and not state.get("emergency"):
+                        stall_since = stall_since or now
+                        if now - stall_since < self.STALL_BEFORE_CHECK_SEC:
+                            if self._stop.is_set():
+                                return
+                            self._abort.wait(self.POLL_INTERVAL_SEC)
+                            continue
                     directions = tuple(state.get("directions") or ())
                     evidence_id = str(uuid.uuid4())
                 else:
+                    stall_since = None
                     if self._stop.is_set():
                         return
                     self._abort.wait(self.POLL_INTERVAL_SEC)
@@ -116,6 +133,8 @@ class PatrolObstacleMonitor:
                     return
                 directions = None
                 blocked_since = None
+                stall_since = None
+                plan_blocked = False
                 reported = False
                 evidence_id = None
                 retry_at = 0.0
@@ -126,7 +145,7 @@ class PatrolObstacleMonitor:
                 self._abort.wait(self.POLL_INTERVAL_SEC)
                 continue
             confirmed = state.get("confirmed", state.get("fresh") and state.get("active"))
-            if waited and confirmed and not reported and now >= retry_at \
+            if waited and confirmed and plan_blocked and not reported and now >= retry_at \
                     and (self._report_thread is None or not self._report_thread.is_alive()):
                 def report_once(current_id=evidence_id or str(uuid.uuid4())):
                     nonlocal reported
@@ -142,14 +161,16 @@ class PatrolObstacleMonitor:
                 self._report_thread = threading.Thread(target=report_once, daemon=True)
                 self._report_thread.start()
                 retry_at = now + self.RETRY_INTERVAL_SEC
-            if waited and confirmed and self.on_detour is not None and self._capture_complete.is_set() \
+            if self._stop.is_set() and state.get("stopped") and confirmed and self.on_detour is not None \
                     and not self.detour_event.is_set() and now >= next_detour_at:
                 try:
                     path = self.on_detour(directions)
+                    plan_blocked = path is None
                     if path is not None and path is not False and not self._abort.is_set():
                         self.detour_path = path
                         self.detour_event.set()
                 except Exception as exc:
+                    plan_blocked = False
                     self.last_error = f"Patrol detour planning failed: {exc}"
                 next_detour_at = time.monotonic() + 5.0
             if self.detour_event.is_set() and self._stop.is_set():
