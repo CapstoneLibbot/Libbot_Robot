@@ -310,7 +310,7 @@ global_costmap:
         - /range/right
         - /range/rear
         input_sensor_type: VARIABLE
-        observation_timeout: 5.0
+        observation_timeout: 1.0
         clear_on_max_reading: true
         clear_threshold: 0.2
         mark_threshold: 0.8
