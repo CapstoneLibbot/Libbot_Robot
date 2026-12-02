@@ -319,7 +319,9 @@ class MoveStep(BaseStep):
         }
         capture_started = False
         patrol_obstacle_monitor = None
+        patrol_obstacle_monitor_factory = None
         patrol_obstacle_start_error = None
+        patrol_obstacle_reporting_error = None
         camera_config = self.config.get("_patrol_camera")
         if self.scan_while_moving and isinstance(camera_config, dict) \
                 and str(context.get("runtime_id", "real")).lower() == "real" \
@@ -327,7 +329,7 @@ class MoveStep(BaseStep):
                 and callable(getattr(self.runtime_gateway, "get_collision_monitor_state", None)):
             try:
                 from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
-                patrol_obstacle_monitor = PatrolObstacleMonitor(
+                patrol_obstacle_monitor_factory = lambda ignore_active: PatrolObstacleMonitor(
                     scanner_device=str(camera_config.get("device") or ""),
                     backend_base_url=str(
                         os.getenv("LIBOT_BACKEND_URL")
@@ -341,7 +343,13 @@ class MoveStep(BaseStep):
                     path_id=str(resolved_goal.get("path_id")),
                     waypoint=requested_target,
                     runtime_gateway=self.runtime_gateway,
+                    on_blocked=(
+                        self.navigation.stop
+                        if self.obstacle_policy == "DETECT_AND_WAIT" else None
+                    ),
+                    ignore_active_until_clear=ignore_active,
                 )
+                patrol_obstacle_monitor = patrol_obstacle_monitor_factory(False)
                 patrol_obstacle_monitor.start()
             except Exception as exc:
                 patrol_obstacle_start_error = f"Could not start patrol obstacle reporting ({type(exc).__name__})."
@@ -351,11 +359,36 @@ class MoveStep(BaseStep):
                 begin_capture()
                 capture_started = True
         try:
-            nav_result = self.navigation.navigate(goal)
+            while True:
+                nav_result = self.navigation.navigate(goal)
+                if patrol_obstacle_monitor is None:
+                    break
+                patrol_obstacle_monitor.stop()
+                if patrol_obstacle_monitor.last_error:
+                    patrol_obstacle_reporting_error = patrol_obstacle_monitor.last_error
+                retry_navigation = (
+                    self.obstacle_policy == "DETECT_AND_WAIT"
+                    and patrol_obstacle_monitor.interrupted_event.is_set()
+                    and nav_result.get("move_status") != "COMPLETED"
+                    and patrol_obstacle_monitor_factory is not None
+                )
+                if not retry_navigation:
+                    break
+                try:
+                    patrol_obstacle_monitor = patrol_obstacle_monitor_factory(True)
+                    patrol_obstacle_monitor.start()
+                except Exception as exc:
+                    patrol_obstacle_reporting_error = (
+                        f"Could not resume patrol obstacle reporting ({type(exc).__name__})."
+                    )
+                    patrol_obstacle_monitor = None
+                    break
         finally:
             capture = {"observations": [], "actual_distance_m": 0.0}
             if patrol_obstacle_monitor is not None:
                 patrol_obstacle_monitor.stop()
+                if patrol_obstacle_monitor.last_error:
+                    patrol_obstacle_reporting_error = patrol_obstacle_monitor.last_error
             if capture_started:
                 finish_capture = getattr(self.runtime_gateway, "finish_patrol_capture", None)
                 if callable(finish_capture):
@@ -418,9 +451,7 @@ class MoveStep(BaseStep):
             "observations": capture.get("observations", []),
             "actual_distance_m": float(capture.get("actual_distance_m", 0.0) or 0.0),
         }
-        obstacle_reporting_error = patrol_obstacle_start_error or (
-            patrol_obstacle_monitor.last_error if patrol_obstacle_monitor is not None else None
-        )
+        obstacle_reporting_error = patrol_obstacle_start_error or patrol_obstacle_reporting_error
         if obstacle_reporting_error:
             result["patrol_obstacle_reporting_error"] = obstacle_reporting_error
         if message:

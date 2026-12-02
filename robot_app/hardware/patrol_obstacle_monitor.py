@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from hardware.barcode_scanner import BarcodeScanner
 from hardware.patrol_evidence import PatrolEvidenceUploader
@@ -29,6 +29,8 @@ class PatrolObstacleMonitor:
         path_id: str,
         waypoint: Any,
         runtime_gateway: Any,
+        on_blocked: Optional[Callable[[], bool]] = None,
+        ignore_active_until_clear: bool = False,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
@@ -38,8 +40,11 @@ class PatrolObstacleMonitor:
         self.path_id = path_id
         self.waypoint = waypoint
         self.runtime_gateway = runtime_gateway
+        self.on_blocked = on_blocked
+        self.ignore_active_until_clear = ignore_active_until_clear
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self.interrupted_event = threading.Event()
         self.last_error: Optional[str] = None
 
     def start(self) -> None:
@@ -63,6 +68,7 @@ class PatrolObstacleMonitor:
         reported = False
         evidence_id: Optional[str] = None
         retry_at = 0.0
+        cancel_requested = False
         while True:
             state = self.runtime_gateway.get_collision_monitor_state()
             now = time.monotonic()
@@ -74,6 +80,14 @@ class PatrolObstacleMonitor:
                 reported = False
                 evidence_id = None
                 retry_at = 0.0
+                cancel_requested = False
+                self.ignore_active_until_clear = False
+                if self._stop.is_set():
+                    return
+                self._stop.wait(self.POLL_INTERVAL_SEC)
+                continue
+
+            if self.ignore_active_until_clear:
                 if self._stop.is_set():
                     return
                 self._stop.wait(self.POLL_INTERVAL_SEC)
@@ -82,6 +96,13 @@ class PatrolObstacleMonitor:
             if blocked_since is None:
                 blocked_since = now
                 evidence_id = str(uuid.uuid4())
+            if self.on_blocked is not None and not cancel_requested:
+                try:
+                    cancel_requested = bool(self.on_blocked())
+                    if cancel_requested:
+                        self.interrupted_event.set()
+                except Exception as exc:
+                    self.last_error = f"Could not pause navigation for patrol obstruction: {exc}"
             finish_requested = self._stop.is_set()
             if now - blocked_since >= self.BLOCKED_AFTER_SEC and not reported \
                     and (now >= retry_at or finish_requested):
