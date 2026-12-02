@@ -72,7 +72,7 @@ def main():
                 rclpy.spin_until_future_complete(node, future, timeout_sec=12)
                 assert future.done() and future.result().success
 
-            def run(angle, distance, seconds, publish=True):
+            def run(angle, distance, seconds, publish=True, max_range=4.0):
                 end = time.monotonic() + seconds
                 while time.monotonic() < end:
                     stamp = node.get_clock().now().to_msg()
@@ -88,7 +88,7 @@ def main():
                         msg.header.stamp = stamp
                         msg.header.frame_id = "sonar_test"
                         msg.radiation_type = Range.ULTRASOUND
-                        msg.field_of_view, msg.min_range, msg.max_range = 0.52, 0.02, 4.0
+                        msg.field_of_view, msg.min_range, msg.max_range = 0.52, 0.02, max_range
                         msg.range = distance
                         publisher.publish(msg)
                     rclpy.spin_once(node, timeout_sec=0.05)
@@ -110,7 +110,13 @@ def main():
             assert cost(0.7, 0) < 80 and cost(0, 1.3) >= 80
             run(math.pi / 2, 1.3, 7, publish=False)
             assert cost(0, 1.3) >= 80, "missing stream should pause expiry"
-            print("PASS: old observation expired, current observation and missing-stream state retained")
+            run(math.pi / 2, float("nan"), 7)
+            assert cost(0, 1.3) >= 80, "invalid readings should pause expiry"
+            run(0, 0.3, 2, max_range=0.5)
+            assert cost(0.3, 0) >= 80, "obstacle inside 50 cm must be marked"
+            run(0, 0.5, 2, max_range=0.5)
+            assert cost(0.3, 0) < 80, "valid reading past 50 cm should clear the near cone"
+            print("PASS: old observation expired; valid, missing and invalid streams handled")
         finally:
             node.destroy_node()
             rclpy.shutdown()
