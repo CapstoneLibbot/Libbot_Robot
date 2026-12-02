@@ -25,7 +25,7 @@ class FakeGateway:
         self.stopped = True
         self.queries = []
 
-    def get_patrol_obstacle_state(self, directions):
+    def get_patrol_obstacle_state(self, directions, require_command=False):
         self.queries.append(directions)
         return {"active": self.active, "fresh": self.fresh, "stopped": self.stopped,
                 "directions": ("front",) if self.active else ()}
@@ -131,6 +131,74 @@ def test_persistent_report_captures_image_and_records_obstacle():
     assert calls[0]["notify_librarian"] is True
 
 
+def test_report_retry_reuses_same_capture_and_evidence(monkeypatch):
+    m = make_monitor(FakeGateway())
+    captures, uploads = [], []
+    m.scanner.patrol_command = lambda *args, **kwargs: captures.append(True) or {
+        "status": "captured", "image_base64": base64.b64encode(b"first-frame").decode()
+    }
+
+    def upload(**kwargs):
+        uploads.append(kwargs)
+        if len(uploads) == 1:
+            raise OSError("backend offline")
+        return {"upload_status": "UPLOADED"}
+
+    m.uploader.upload_and_record = upload
+    monkeypatch.setattr("hardware.patrol_obstacle_monitor.time.sleep", lambda _: None)
+    m._record_obstruction("same-evidence")
+    assert len(captures) == 1 and len(uploads) == 2
+    assert all(item["image"] == b"first-frame" and item["evidence_id"] == "same-evidence"
+               for item in uploads)
+
+
+def test_persistent_obstacle_resumes_only_after_checked_detour_even_if_upload_slow():
+    gateway = FakeGateway()
+    m = make_monitor(gateway)
+    release_upload = threading.Event()
+    checks = []
+
+    def report(_evidence_id):
+        m._capture_complete.set()
+        release_upload.wait(2)
+
+    def detour(directions):
+        checks.append(directions)
+        return True
+
+    m._record_obstruction = report
+    m.on_detour = detour
+    m.start()
+    try:
+        wait_for(m.interrupted_event.is_set)
+        m._stop.set()
+        wait_for(m.detour_event.is_set)
+        m.stop()
+        assert gateway.active and checks == [("front",)]
+        assert not release_upload.is_set(), "slow upload must not block the checked detour"
+    finally:
+        release_upload.set()
+        m.abort()
+        m.stop()
+
+
+def test_no_detour_keeps_patrol_stopped():
+    gateway = FakeGateway()
+    m = make_monitor(gateway)
+    m._record_obstruction = lambda _eid: m._capture_complete.set()
+    checked = []
+    m.on_detour = lambda directions: checked.append(directions) or False
+    m.start()
+    try:
+        wait_for(m.interrupted_event.is_set)
+        m._stop.set()
+        wait_for(lambda: bool(checked))
+        assert m._thread.is_alive() and not m.detour_event.is_set()
+    finally:
+        m.abort()
+        m.stop()
+
+
 def test_directional_ranges_use_latched_direction_and_reject_invalid():
     gateway = RobotRuntimeGateway({})
     now = time.monotonic()
@@ -192,3 +260,53 @@ def test_patrol_does_not_resubmit_goal_while_sonar_is_blocked(monkeypatch):
         if worker.is_alive():
             step.stop()
             worker.join(2)
+
+
+def test_patrol_executes_exact_checked_detour(monkeypatch):
+    class DetourGateway(FakeGateway):
+        pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+
+        def get_patrol_obstacle_state(self, directions, require_command=False):
+            if require_command and directions is None:
+                return {"active": False, "fresh": True, "directions": (), "stopped": True}
+            return super().get_patrol_obstacle_state(directions)
+
+        def find_patrol_detour(self, target, directions):
+            assert directions == ("front",)
+            return checked_path
+
+        def reset_patrol_command(self):
+            pass
+
+    gateway = DetourGateway()
+    checked_path = object()
+    context = RobotContext()
+    context.set("current_pose", {"x": 0.0, "y": 0.0})
+    context.set("runtime_id", "real")
+    step = MoveStep({"target": {"x": 1.0, "y": 0.0}, "speed_mode": "PATROL",
+                     "obstacle_policy": "WAIT_RESUME", "_runtime_gateway": gateway})
+    cancelled = threading.Event()
+    calls = []
+
+    class Navigation:
+        def stop(self):
+            cancelled.set()
+            return True
+
+        def navigate(self, goal):
+            calls.append("navigate")
+            assert cancelled.wait(2)
+            return {"move_status": "FAILED", "nav2_result_code": "CANCELED"}
+
+        def follow_checked_path(self, path, goal):
+            assert path is checked_path
+            calls.append("follow_checked_path")
+            return {"move_status": "COMPLETED", "nav2_result_code": "SUCCEEDED"}
+
+    step.navigation = Navigation()
+    monkeypatch.setattr(PatrolObstacleMonitor, "BLOCKED_AFTER_SEC", 0.15)
+    monkeypatch.setattr(PatrolObstacleMonitor, "POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr(PatrolObstacleMonitor, "_record_obstruction", lambda self, eid: self._capture_complete.set())
+    result = step.execute(context)
+    assert result["move_status"] == "COMPLETED"
+    assert calls == ["navigate", "follow_checked_path"]

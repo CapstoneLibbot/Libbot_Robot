@@ -17,6 +17,7 @@ class PatrolObstacleMonitor:
     BLOCKED_AFTER_SEC = 10.0
     POLL_INTERVAL_SEC = 0.2
     RETRY_INTERVAL_SEC = 10.0
+    REPORT_ATTEMPTS = 3
 
     def __init__(
         self,
@@ -30,6 +31,8 @@ class PatrolObstacleMonitor:
         waypoint: Any,
         runtime_gateway: Any,
         on_blocked: Optional[Callable[[], bool]] = None,
+        on_detour: Optional[Callable[[tuple[str, ...]], Any]] = None,
+        require_command: bool = False,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
@@ -40,10 +43,16 @@ class PatrolObstacleMonitor:
         self.waypoint = waypoint
         self.runtime_gateway = runtime_gateway
         self.on_blocked = on_blocked
+        self.on_detour = on_detour
+        self.require_command = require_command
         self._stop = threading.Event()
         self._abort = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.interrupted_event = threading.Event()
+        self.detour_event = threading.Event()
+        self.detour_path = None
+        self._capture_complete = threading.Event()
+        self._report_thread: Optional[threading.Thread] = None
         self.last_error: Optional[str] = None
 
     def start(self) -> None:
@@ -72,8 +81,11 @@ class PatrolObstacleMonitor:
         retry_at = 0.0
         cancel_requested = False
         next_cancel_at = 0.0
+        next_detour_at = 0.0
         while not self._abort.is_set():
-            state = self.runtime_gateway.get_patrol_obstacle_state(directions)
+            state = self.runtime_gateway.get_patrol_obstacle_state(
+                directions, require_command=self.require_command,
+            )
             now = time.monotonic()
             if directions is None:
                 if state.get("active"):
@@ -109,17 +121,39 @@ class PatrolObstacleMonitor:
                 retry_at = 0.0
                 cancel_requested = False
                 next_cancel_at = 0.0
+                next_detour_at = 0.0
+                self._capture_complete.clear()
                 self._abort.wait(self.POLL_INTERVAL_SEC)
                 continue
             confirmed = state.get("confirmed", state.get("fresh") and state.get("active"))
-            if waited and confirmed and not reported and now >= retry_at:
+            if waited and confirmed and not reported and now >= retry_at \
+                    and (self._report_thread is None or not self._report_thread.is_alive()):
+                def report_once(current_id=evidence_id or str(uuid.uuid4())):
+                    nonlocal reported
+                    try:
+                        self._record_obstruction(current_id)
+                        if current_id == evidence_id:
+                            reported = True
+                        self.last_error = None
+                    except Exception as exc:
+                        self.last_error = f"Patrol obstruction report failed: {exc}"
+                        print(self.last_error, flush=True)
+                        self._capture_complete.set()
+                self._report_thread = threading.Thread(target=report_once, daemon=True)
+                self._report_thread.start()
+                retry_at = now + self.RETRY_INTERVAL_SEC
+            if waited and confirmed and self.on_detour is not None and self._capture_complete.is_set() \
+                    and not self.detour_event.is_set() and now >= next_detour_at:
                 try:
-                    self._record_obstruction(evidence_id or str(uuid.uuid4()))
-                    reported = True
-                    self.last_error = None
+                    path = self.on_detour(directions)
+                    if path is not None and path is not False and not self._abort.is_set():
+                        self.detour_path = path
+                        self.detour_event.set()
                 except Exception as exc:
-                    self.last_error = f"Patrol obstruction report failed: {exc}"
-                    retry_at = now + self.RETRY_INTERVAL_SEC
+                    self.last_error = f"Patrol detour planning failed: {exc}"
+                next_detour_at = time.monotonic() + 5.0
+            if self.detour_event.is_set() and self._stop.is_set():
+                return
             self._abort.wait(self.POLL_INTERVAL_SEC)
 
     def _record_obstruction(self, evidence_id: str) -> None:
@@ -134,20 +168,33 @@ class PatrolObstacleMonitor:
         except Exception:
             image = None
 
-        result = self.uploader.upload_and_record(
-            evidence_id=evidence_id,
-            evidence_type="OBSERVATION",
-            path_id=self.path_id,
-            image=image,
-            observed_at_utc=observed_at,
-            category="OBSTACLE",
-            severity="HIGH",
-            endpoint_id=self._endpoint_id(self.waypoint),
-            message="Robot gặp vật cản trong 10 giây khi tuần tra và đang dừng chờ đường thông.",
-            notify_librarian=True,
-        )
-        if result.get("upload_status") != "UPLOADED":
-            raise RuntimeError(str(result.get("upload_error") or "Patrol image was not stored in R2."))
+        # Capture is attempted while the robot is still stopped. Upload may be
+        # slow or unavailable and should not prevent a separately checked detour.
+        self._capture_complete.set()
+
+        last_error = None
+        for attempt in range(self.REPORT_ATTEMPTS):
+            try:
+                result = self.uploader.upload_and_record(
+                    evidence_id=evidence_id,
+                    evidence_type="OBSERVATION",
+                    path_id=self.path_id,
+                    image=image,
+                    observed_at_utc=observed_at,
+                    category="OBSTACLE",
+                    severity="HIGH",
+                    endpoint_id=self._endpoint_id(self.waypoint),
+                    message="Robot gặp vật cản trong 10 giây khi tuần tra và đang tìm đường vòng an toàn.",
+                    notify_librarian=True,
+                )
+                if result.get("upload_status") == "UPLOADED":
+                    return
+                last_error = str(result.get("upload_error") or "Patrol image was not stored in R2.")
+            except Exception as exc:
+                last_error = str(exc)
+            if attempt + 1 < self.REPORT_ATTEMPTS:
+                time.sleep(self.RETRY_INTERVAL_SEC)
+        raise RuntimeError(last_error or "Patrol obstacle report failed.")
 
     @staticmethod
     def _endpoint_id(waypoint: Any) -> Optional[str]:

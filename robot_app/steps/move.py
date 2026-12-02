@@ -336,7 +336,7 @@ class MoveStep(BaseStep):
             try:
                 from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
                 camera_config = camera_config if isinstance(camera_config, dict) else {}
-                patrol_obstacle_monitor_factory = lambda: PatrolObstacleMonitor(
+                patrol_obstacle_monitor_factory = lambda require_command=False: PatrolObstacleMonitor(
                     scanner_device=str(camera_config.get("device") or ""),
                     backend_base_url=str(
                         os.getenv("LIBOT_BACKEND_URL")
@@ -351,6 +351,10 @@ class MoveStep(BaseStep):
                     waypoint=requested_target,
                     runtime_gateway=self.runtime_gateway,
                     on_blocked=self.navigation.stop,
+                    on_detour=lambda directions: self.runtime_gateway.find_patrol_detour(
+                        requested_target, directions
+                    ),
+                    require_command=require_command,
                 )
                 patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
                 self._patrol_obstacle_monitor = patrol_obstacle_monitor
@@ -363,8 +367,13 @@ class MoveStep(BaseStep):
                 begin_capture()
                 capture_started = True
         try:
+            checked_detour = None
             while True:
-                nav_result = self.navigation.navigate(goal)
+                if checked_detour is None:
+                    nav_result = self.navigation.navigate(goal)
+                else:
+                    nav_result = self.navigation.follow_checked_path(checked_detour, goal)
+                    checked_detour = None
                 if patrol_obstacle_monitor is None:
                     break
                 patrol_obstacle_monitor.stop()
@@ -379,7 +388,11 @@ class MoveStep(BaseStep):
                 if not retry_navigation:
                     break
                 try:
-                    patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
+                    detouring = patrol_obstacle_monitor.detour_event.is_set()
+                    if detouring:
+                        self.runtime_gateway.reset_patrol_command()
+                        checked_detour = patrol_obstacle_monitor.detour_path
+                    patrol_obstacle_monitor = patrol_obstacle_monitor_factory(detouring)
                     self._patrol_obstacle_monitor = patrol_obstacle_monitor
                     patrol_obstacle_monitor.start()
                 except Exception as exc:

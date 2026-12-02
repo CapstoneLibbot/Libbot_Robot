@@ -243,6 +243,65 @@ class NavigationController:
             if node is not None:
                 node.destroy_node()
 
+    def follow_checked_path(self, path: Any, goal: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute exactly the path validated by the patrol obstacle monitor."""
+        started_at = time.monotonic()
+        node = None
+        executor = None
+        try:
+            import rclpy
+            from action_msgs.msg import GoalStatus
+            from nav2_msgs.action import FollowPath
+            from rclpy.action import ActionClient
+            from rclpy.executors import SingleThreadedExecutor
+            from rclpy.parameter import Parameter
+
+            if not rclpy.ok():
+                rclpy.init(args=None)
+            node = rclpy.create_node(
+                f"libot_checked_path_{uuid.uuid4().hex[:8]}",
+                parameter_overrides=[Parameter("use_sim_time", value=self.use_sim_time)],
+            )
+            executor = SingleThreadedExecutor()
+            executor.add_node(node)
+            client = ActionClient(node, FollowPath, "/follow_path")
+            if not client.wait_for_server(timeout_sec=10.0):
+                return self._result("FAILED", "NAV2_UNAVAILABLE", started_at, "FollowPath is unavailable.")
+            request = FollowPath.Goal()
+            request.path = path
+            request.controller_id = "FollowPath"
+            sent = client.send_goal_async(request)
+            executor.spin_until_future_complete(sent, timeout_sec=10.0)
+            if not sent.done() or sent.result() is None or not sent.result().accepted:
+                return self._result("FAILED", "GOAL_REJECTED", started_at, "FollowPath was not accepted.")
+            handle = sent.result()
+            with self._goal_lock:
+                self._goal_handle = handle
+            result_future = handle.get_result_async()
+            executor.spin_until_future_complete(result_future, timeout_sec=float(goal.get("timeout_sec") or 60.0))
+            if not result_future.done():
+                cancel = handle.cancel_goal_async()
+                executor.spin_until_future_complete(cancel, timeout_sec=5.0)
+                executor.spin_until_future_complete(result_future, timeout_sec=5.0)
+                code = "TIMEOUT" if result_future.done() else "TIMEOUT_CANCEL_RESULT_PENDING"
+                return self._result("FAILED", code, started_at, "Checked detour timed out.")
+            result = result_future.result()
+            if result.status == GoalStatus.STATUS_SUCCEEDED:
+                return {"move_status": "COMPLETED", "final_pose": None,
+                        "nav2_result_code": "SUCCEEDED", "duration_ms": int((time.monotonic() - started_at) * 1000)}
+            code = "CANCELED" if result.status == GoalStatus.STATUS_CANCELED else "ABORTED"
+            return self._result("FAILED", code, started_at, "Checked detour did not complete.")
+        except Exception as exc:
+            return self._result("FAILED", "NAVIGATION_EXCEPTION", started_at, str(exc))
+        finally:
+            with self._goal_lock:
+                self._goal_handle = None
+            if executor is not None and node is not None:
+                executor.remove_node(node)
+                executor.shutdown(timeout_sec=1.0)
+            if node is not None:
+                node.destroy_node()
+
     @staticmethod
     def _wait_for_sim_clock(node: Any, rclpy: Any, timeout_sec: float = 10.0) -> bool:
         deadline = time.monotonic() + timeout_sec

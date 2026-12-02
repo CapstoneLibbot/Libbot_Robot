@@ -147,6 +147,9 @@ class RobotRuntimeGateway:
         self._patrol_range_samples: Dict[str, tuple[float, float, float]] = {}
         self._patrol_command = (0.0, 0.0, 0.0)
         self._patrol_command_at: Optional[float] = None
+        self._patrol_command_reset_at: Optional[float] = None
+        self._patrol_global_costmap = None
+        self._patrol_costmap_at: Optional[float] = None
         self._localization_attempt_start_stamp_ns = 0
         self._localization_attempt_id = 0
         self._auto_return_pending_attempt_id: Optional[int] = None
@@ -261,6 +264,7 @@ class RobotRuntimeGateway:
                 lambda msg, direction=direction: self._on_patrol_range(direction, msg), 10,
             )
         self._node.create_subscription(Twist, "/cmd_vel_nav", self._on_patrol_command, 10)
+        self._node.create_subscription(OccupancyGrid, "/global_costmap/costmap", self._on_patrol_costmap, 10)
         self._node.create_subscription(
             CollisionMonitorState,
             "/collision_monitor_state",
@@ -2587,12 +2591,26 @@ class RobotRuntimeGateway:
                 self._patrol_command = command
                 self._patrol_command_at = time.monotonic()
 
-    def get_patrol_obstacle_state(self, directions: Optional[tuple[str, ...]] = None) -> Dict[str, Any]:
+    def _on_patrol_costmap(self, message: Any) -> None:
+        with self._lock:
+            self._patrol_global_costmap = message
+            self._patrol_costmap_at = time.monotonic()
+
+    def reset_patrol_command(self) -> None:
+        with self._lock:
+            self._patrol_command_at = None
+            self._patrol_command_reset_at = time.monotonic()
+
+    def get_patrol_obstacle_state(self, directions: Optional[tuple[str, ...]] = None,
+                                  require_command: bool = False) -> Dict[str, Any]:
         """Read fresh sonars in the motion direction, or the latched blocked directions."""
         now = time.monotonic()
         with self._lock:
             if directions is None:
                 if self._patrol_command_at is None or now - self._patrol_command_at > 2.0:
+                    if require_command and self._patrol_command_reset_at is not None \
+                            and now - self._patrol_command_reset_at < 1.0:
+                        return {"active": False, "fresh": False, "directions": ()}
                     # A blocked controller may never emit a nonzero command.
                     # Patrols normally advance forward, so keep checking front.
                     vx, vy, wz = (1.0, 0.0, 0.0)
@@ -2631,6 +2649,94 @@ class RobotRuntimeGateway:
             )
             return {"active": bool(blocked), "fresh": fresh, "confirmed": confirmed,
                     "directions": blocked, "stopped": stopped}
+
+    def find_patrol_detour(self, target: Dict[str, Any], directions: tuple[str, ...]) -> Optional[Any]:
+        """Compute a path without moving, then conservatively validate it against live data."""
+        from hardware.patrol_detour import is_detour_safe
+        import rclpy
+        from action_msgs.msg import GoalStatus
+        from nav2_msgs.action import ComputePathToPose
+        from rclpy.action import ActionClient
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.time import Time
+
+        state = self.get_patrol_obstacle_state(directions)
+        if not state.get("fresh") or not state.get("confirmed") or not state.get("stopped"):
+            return False
+        with self._lock:
+            samples = {name: self._patrol_range_samples.get(name) for name in directions}
+        arcs = []
+        try:
+            for name, sample in samples.items():
+                if sample is None or time.monotonic() - sample[2] > 1.0 or not math.isfinite(sample[0]):
+                    return False
+                if sample[0] >= 0.5:
+                    continue
+                t = self._tf_buffer.lookup_transform("map", f"ultrasonic_{name}_link", Time()).transform
+                q = t.rotation
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                arcs.append((t.translation.x, t.translation.y, yaw, sample[0], math.radians(15)))
+            if not arcs:
+                return False
+            node = rclpy.create_node(f"patrol_detour_{uuid.uuid4().hex[:8]}")
+            executor = SingleThreadedExecutor()
+            executor.add_node(node)
+            try:
+                client = ActionClient(node, ComputePathToPose, "/compute_path_to_pose")
+                if not client.wait_for_server(timeout_sec=2.0):
+                    return False
+                goal = ComputePathToPose.Goal()
+                goal.goal.header.frame_id = "map"
+                goal.goal.header.stamp = node.get_clock().now().to_msg()
+                goal.goal.pose.position.x = float(target["x"])
+                goal.goal.pose.position.y = float(target["y"])
+                yaw = float(target.get("theta", 0.0))
+                goal.goal.pose.orientation.z = math.sin(yaw / 2)
+                goal.goal.pose.orientation.w = math.cos(yaw / 2)
+                goal.use_start = False
+                goal.planner_id = "GridBased"
+                sent = client.send_goal_async(goal)
+                executor.spin_until_future_complete(sent, timeout_sec=3.0)
+                if not sent.done() or not sent.result() or not sent.result().accepted:
+                    return False
+                result = sent.result().get_result_async()
+                executor.spin_until_future_complete(result, timeout_sec=5.0)
+                if not result.done() or result.result().status != GoalStatus.STATUS_SUCCEEDED:
+                    return False
+                path = result.result().result.path
+                points = [(p.pose.position.x, p.pose.position.y) for p in path.poses]
+            finally:
+                executor.remove_node(node)
+                executor.shutdown(timeout_sec=1.0)
+                node.destroy_node()
+            with self._lock:
+                grid, stamp = self._patrol_global_costmap, self._patrol_costmap_at
+                latest = {name: self._patrol_range_samples.get(name) for name in directions}
+            current = self.get_patrol_obstacle_state(directions)
+            if not current.get("fresh") or not current.get("confirmed") or not current.get("stopped"):
+                return False
+            if any(latest[name] is None or abs(latest[name][0] - samples[name][0]) > 0.05
+                   for name in directions):
+                return False
+            if grid is None or stamp is None or time.monotonic() - stamp > 1.5:
+                return False
+            # Require the global planner to have received the current sonar mark.
+            for sx, sy, angle, distance, _ in arcs:
+                x, y = sx + distance * math.cos(angle), sy + distance * math.sin(angle)
+                ix = math.floor((x - grid.info.origin.position.x) / grid.info.resolution)
+                iy = math.floor((y - grid.info.origin.position.y) / grid.info.resolution)
+                nearby = [grid.data[j * grid.info.width + i]
+                          for i in range(max(0, ix - 1), min(grid.info.width, ix + 2))
+                          for j in range(max(0, iy - 1), min(grid.info.height, iy + 2))]
+                if not nearby or max(nearby) < 100:
+                    return False
+            if not points or math.hypot(points[-1][0] - float(target["x"]),
+                                        points[-1][1] - float(target["y"])) > 0.10:
+                return False
+            return path if is_detour_safe(points, grid, arcs) else None
+        except Exception as exc:
+            print(f"Patrol detour planning unavailable: {exc}", flush=True)
+            return False
 
     def get_collision_monitor_state(self) -> Dict[str, Any]:
         """Return a fresh Nav2 collision state; STOP and APPROACH mean an obstruction is active."""
