@@ -551,10 +551,10 @@ class Nav2ConfigurationTests(unittest.TestCase):
         self.assertEqual(global_params["update_frequency"], 4.0)
         self.assertEqual(global_params["publish_frequency"], 2.0)
         expected_topics = [
-            "/range/front",
-            "/range/left",
-            "/range/right",
-            "/range/rear",
+            "/range_limited/front",
+            "/range_limited/left",
+            "/range_limited/right",
+            "/range_limited/rear",
         ]
         expected_plugins = {
             "local_costmap": ["obstacle_layer", "range_layer", "inflation_layer"],
@@ -578,7 +578,7 @@ class Nav2ConfigurationTests(unittest.TestCase):
                 )
                 self.assertEqual(layer["plugin"], expected_plugin)
                 if costmap_name == "global_costmap":
-                    self.assertEqual(layer["observation_timeout"], 5.0)
+                    self.assertEqual(layer["observation_timeout"], 1.0)
                 self.assertTrue(layer["enabled"])
                 self.assertEqual(layer["topics"], expected_topics)
                 self.assertEqual(layer["input_sensor_type"], "VARIABLE")

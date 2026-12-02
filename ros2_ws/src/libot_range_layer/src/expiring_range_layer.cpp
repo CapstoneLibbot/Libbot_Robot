@@ -58,8 +58,12 @@ public:
     bool tf_failed = false;
     const auto now = Clock::now();
     for (const auto & m : messages) {
+      if (!std::isfinite(m.range) || m.range < m.min_range) {
+        stream_seen_.erase(m.header.frame_id);
+        continue;
+      }
       stream_seen_[m.header.frame_id] = now;
-      if (!std::isfinite(m.range) || m.range < m.min_range || m.range >= m.max_range) {
+      if (m.range >= m.max_range) {
         continue;
       }
       try {

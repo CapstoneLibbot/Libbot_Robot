@@ -248,10 +248,10 @@ local_costmap:
         plugin: nav2_costmap_2d::RangeSensorLayer
         enabled: true
         topics:
-        - /range/front
-        - /range/left
-        - /range/right
-        - /range/rear
+        - /range_limited/front
+        - /range_limited/left
+        - /range_limited/right
+        - /range_limited/rear
         input_sensor_type: VARIABLE
         clear_on_max_reading: true
         clear_threshold: 0.2
@@ -305,10 +305,10 @@ global_costmap:
         plugin: libot_range_layer::ExpiringRangeLayer
         enabled: true
         topics:
-        - /range/front
-        - /range/left
-        - /range/right
-        - /range/rear
+        - /range_limited/front
+        - /range_limited/left
+        - /range_limited/right
+        - /range_limited/rear
         input_sensor_type: VARIABLE
         observation_timeout: 1.0
         clear_on_max_reading: true
