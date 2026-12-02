@@ -6,10 +6,15 @@ import os
 import tempfile
 from typing import Any
 
+ROBOFLOW_API_URL = os.getenv("ROBOFLOW_API_URL", "https://serverless.roboflow.com")
+ROBOFLOW_WORKSPACE = os.getenv("ROBOFLOW_WORKSPACE", "ok-ok-ziiym")
+ROBOFLOW_WORKFLOW_ID = os.getenv("ROBOFLOW_WORKFLOW_ID", "libot")
+ROBOFLOW_CLASS = os.getenv("ROBOFLOW_CLASS", "cardboard box")
+
 
 def create_client(api_key: str) -> Any:
     from inference_sdk import InferenceHTTPClient, InferenceConfiguration
-    return InferenceHTTPClient(api_url="https://serverless.roboflow.com", api_key=api_key).configure(
+    return InferenceHTTPClient(api_url=ROBOFLOW_API_URL, api_key=api_key).configure(
         InferenceConfiguration(api_key_transport="header", workflow_run_retries_enabled=False)
     )
 
@@ -43,8 +48,13 @@ def detect_leaning_book(client: Any, jpeg: bytes, threshold: float) -> dict[str,
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as image:
             path = image.name
             image.write(jpeg)
-        result = client.run_workflow(workspace_name="ok-ok-ziiym", workflow_id="general-segmentation-api-7",
-                                     images={"image": path}, parameters={"classes": "cardboard box"}, use_cache=True)
+        result = client.run_workflow(
+            workspace_name=ROBOFLOW_WORKSPACE,
+            workflow_id=ROBOFLOW_WORKFLOW_ID,
+            images={"image": path},
+            parameters={"classes": ROBOFLOW_CLASS},
+            use_cache=True,
+        )
     finally:
         if path:
             os.unlink(path)

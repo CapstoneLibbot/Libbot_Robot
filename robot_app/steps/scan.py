@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, Optional
 
@@ -34,12 +35,19 @@ class ScanStep(BaseStep):
         if not self.config.get("_inventory_shelf_scan"):
             return self._scan_once(context)
         if context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
+            from hardware.inventory_detection import finish_inventory_detection
+            finish_inventory_detection(context, sweep_completed=False)
             return {"status": "error", "type": "SCAN", "scan_status": "FAILED", "message": "Inventory scan cancelled."}
+        self._start_inventory_detection(context)
         result = self._scan_once(context)
         if result.get("status") != "scanned":
+            from hardware.inventory_detection import finish_inventory_detection
+            finish_inventory_detection(context, sweep_completed=False)
             return result
         previous = context.get("inventory_scanned_items")
         if not isinstance(previous, list):
+            from hardware.inventory_detection import finish_inventory_detection
+            finish_inventory_detection(context, sweep_completed=False)
             return {"status": "error", "type": "SCAN", "scan_status": "FAILED", "message": "Inventory scan state is missing."}
         items = list(previous)
         seen = {(item["qr_code"].casefold(), item["level_number"]) for item in items}
@@ -50,13 +58,64 @@ class ScanStep(BaseStep):
                 items.append(item)
         context.set("inventory_scanned_items", items)
         if context.get("inventory_scan_complete") and not items:
+            from hardware.inventory_detection import finish_inventory_detection
+            finish_inventory_detection(context, sweep_completed=False)
             return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
                     "message": "No books were read across the shelf; inventory cannot be verified safely."}
         result["scanned_items"] = items
         result["scanned_count"] = len(items)
         result["scan_status"] = "COMPLETED" if items else "NO_DATA"
         context.set("last_scan", result)
+        if context.get("inventory_scan_complete"):
+            from hardware.inventory_detection import finish_inventory_detection
+            visual_check = finish_inventory_detection(context, sweep_completed=True)
+            if visual_check is not None:
+                result["visual_check_status"] = visual_check.get("status")
         return result
+
+    def _start_inventory_detection(self, context: RobotContext) -> None:
+        runtime_id = str(context.get("runtime_id") or "real").lower()
+        if runtime_id == "sim":
+            return
+
+        shelf = context.get("current_shelf")
+        if not isinstance(shelf, dict):
+            return
+        shelf_id = str(shelf.get("shelf_id") or "")
+        current = context.get("_inventory_detection_reporter")
+        if current is not None and str(getattr(current, "shelf_id", "")) == shelf_id:
+            return
+        if current is not None:
+            from hardware.inventory_detection import finish_inventory_detection
+            finish_inventory_detection(context, sweep_completed=False)
+
+        detector = self.config.get("_inventory_visual_detector")
+        detector = detector if isinstance(detector, dict) else {}
+        backend_base_url = str(
+            os.getenv("LIBOT_BACKEND_URL")
+            or detector.get("backend_base_url")
+            or self.config.get("backend_base_url")
+            or context.get("backend_base_url")
+            or ""
+        ).strip().rstrip("/")
+        job_id = str(context.get("job_id") or context.get("task_id") or "")
+        execution_id = str(context.get("execution_id") or job_id)
+        try:
+            threshold = float(detector.get("threshold", 0.70))
+        except (TypeError, ValueError):
+            threshold = 0.70
+        from hardware.inventory_detection import InventoryDetectionReporter
+        reporter = InventoryDetectionReporter(
+            scanner_device=str(detector.get("device") or self.config.get("device") or ""),
+            backend_base_url=backend_base_url,
+            job_id=job_id,
+            execution_id=execution_id,
+            shelf_id=shelf_id,
+            shelf_code=str(shelf.get("shelf_code") or shelf.get("shelf_name") or shelf_id),
+            threshold=threshold,
+        )
+        context.set("_inventory_detection_reporter", reporter)
+        reporter.start()
 
     def _scan_once(self, context: RobotContext) -> Any:
         started_at = time.monotonic()

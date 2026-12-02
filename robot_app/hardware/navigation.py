@@ -252,14 +252,16 @@ class NavigationController:
             rclpy.spin_once(node, timeout_sec=min(0.1, deadline - time.monotonic()))
         return node.get_clock().now().nanoseconds > 0
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         with self._goal_lock:
             goal_handle = self._goal_handle
-        if goal_handle is not None:
-            try:
-                goal_handle.cancel_goal_async()
-            except Exception:
-                pass
+        if goal_handle is None:
+            return False
+        try:
+            goal_handle.cancel_goal_async()
+            return True
+        except Exception:
+            return False
 
     def _result(
         self,

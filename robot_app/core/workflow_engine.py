@@ -113,7 +113,7 @@ class WorkflowEngine:
         with self.lock:
             self.context.set_step_result(step.name, result)
         step_type = str(step.step_type).upper()
-        succeeded = self._result_succeeded(step_type, result)
+        succeeded = self._result_succeeded(step_type, result, configuration)
         finished_at = datetime.now(timezone.utc).isoformat()
         error = None if succeeded else str(result.get("message") or result.get("error") or "Step failed.") if isinstance(result, dict) else "Step failed."
         return {
@@ -133,11 +133,14 @@ class WorkflowEngine:
         }
 
     @staticmethod
-    def _result_succeeded(step_type: str, result: Any) -> bool:
+    def _result_succeeded(step_type: str, result: Any, configuration: Optional[Dict[str, Any]] = None) -> bool:
         if not isinstance(result, dict):
             return True
         if step_type == "MOVE":
-            return result.get("status") == "ok" and result.get("move_status") == "COMPLETED"
+            may_continue = bool((configuration or {}).get("continue_on_failure"))
+            return result.get("status") == "ok" and (
+                result.get("move_status") == "COMPLETED" or may_continue
+            )
         if step_type == "SCAN":
             return result.get("status") == "scanned"
         if step_type == "END":
@@ -168,9 +171,11 @@ class WorkflowEngine:
         result = step_result.get("result", {})
 
         if step_type == "MOVE":
+            params = step_def.get("params", step_def) if isinstance(step_def, dict) else {}
+            may_continue = isinstance(params, dict) and bool(params.get("continue_on_failure"))
             return (
                 result.get("status") == "ok"
-                and result.get("move_status") == "COMPLETED"
+                and (result.get("move_status") == "COMPLETED" or may_continue)
             )
 
         if step_type == "SCAN":
@@ -311,6 +316,11 @@ class WorkflowEngine:
             failed_step = failed_step or "workflow_transition_limit"
             failure_message = failure_message or "Workflow transition limit was reached."
 
+        # A failed move, cancellation, or transition limit can leave the shelf
+        # detector active before the final QR scan gets a chance to stop it.
+        from hardware.inventory_detection import finish_inventory_detection
+        finish_inventory_detection(self.context, sweep_completed=False)
+
         low_battery_preempted = execution_id is not None and self._is_low_battery_preempt_requested(execution_id)
         cancelled = execution_id is not None and self._is_cancelled(execution_id)
         return {
@@ -425,11 +435,11 @@ class WorkflowEngine:
             result["status"] = "cancelled"
             result["error"] = "LOW_BATTERY: job interrupted at a safe step boundary."
         completion_reported = False
-        should_return_to_park = True
-        if result.get("status") == "ok":
+        should_return_to_park = result.get("status") in {"ok", "error"}
+        if should_return_to_park:
             idle_wait_event = self._prepare_for_next_task_wait(execution_id)
-            # The configured workflow has finished at the destination. Report that now so
-            # the mobile app can open its feedback screen before the idle grace period.
+            # Report the terminal job state before the idle grace period so the UI can
+            # update immediately while the robot stays available for another task.
             completion_reported = self._report_completion(task_id, execution_id, result)
             if idle_wait_event is not None:
                 should_return_to_park = self._wait_for_next_task(execution_id, idle_wait_event, result)
@@ -505,7 +515,7 @@ class WorkflowEngine:
         return not task_received
 
     def _return_to_wait_point(self, execution_id: str, workflow_result: Dict[str, Any]) -> None:
-        if workflow_result.get("status") != "ok":
+        if workflow_result.get("status") not in {"ok", "error"}:
             return
         with self.lock:
             execution = dict(self.executions.get(execution_id, {}))
@@ -613,8 +623,10 @@ class WorkflowEngine:
             execution = self.executions.get(execution_id)
             if execution is None:
                 return
+            step_run_id = str(uuid.uuid4())
             execution.update({
                 "current_step": str(step_def.get("id", step_def.get("name", ""))),
+                "current_step_run_id": step_run_id,
                 "current_step_name": str(step_def.get("name", step_def.get("id", ""))),
                 "current_step_type": step_type,
                 "expected_event_type": (
@@ -648,6 +660,7 @@ class WorkflowEngine:
             "runtimeId": execution.get("runtime_id") or self.context.get("runtime_id"),
             "status": status,
             "stepId": execution.get("current_step"),
+            "stepRunId": execution.get("current_step_run_id"),
             "stepName": execution.get("current_step_name"),
             "stepType": execution.get("current_step_type"),
             "expectedEventType": execution.get("expected_event_type"),
@@ -761,7 +774,6 @@ class WorkflowEngine:
         require_hardware: bool,
         allow_active_workflow: bool = False,
         require_robot_ui: bool = True,
-        require_patrol_detector: bool = False,
     ) -> Dict[str, Any]:
         runtime_id = str(os.getenv("LIBOT_RUNTIME_ID") or self.settings.get("runtime", {}).get("id", "real")).lower()
         checks: Dict[str, Any] = {"runtime_id": runtime_id}
@@ -793,14 +805,6 @@ class WorkflowEngine:
             checks["scanner"] = scanner_check
             if scanner_check.get("status") != "ready":
                 return self._error(scanner_check.get("message", "IMX500 camera is unavailable."), "PREFLIGHT_FAILED", checks=checks)
-            if require_patrol_detector:
-                detector_check = BarcodeScanner(scanner).patrol_status()
-                checks["patrol_detector"] = detector_check
-                if detector_check.get("status") != "ready":
-                    return self._error(
-                        detector_check.get("message", "Patrol leaning-book detector is unavailable."),
-                        "PREFLIGHT_FAILED", checks=checks,
-                    )
             if require_robot_ui:
                 ui = hardware.get("ui", {})
                 if not ui.get("enabled", False) or str(ui.get("driver", "tkinter")).lower() != "tkinter":
@@ -840,14 +844,6 @@ class WorkflowEngine:
         runtime_id = str(request.get("runtime_id", "")).lower()
         if allow_safe_queue and runtime_id != "real":
             return self._error("Automatic charging is available only for the real runtime.")
-        if runtime_id == "real" and str(request.get("workflow_type", "")).upper() == "LIBRARY_PATROL":
-            scanner = self.settings.get("hardware", {}).get("scanner", {})
-            detector_check = BarcodeScanner(scanner).patrol_status()
-            if detector_check.get("status") != "ready":
-                return self._error(
-                    detector_check.get("message", "LIBRARY_PATROL requires an available Roboflow detector."),
-                    "PREFLIGHT_FAILED",
-                )
         execution_id = str(request.get("execution_id") or uuid.uuid4())
 
         queued = False
@@ -935,7 +931,6 @@ class WorkflowEngine:
                 bool(request.get("require_hardware", False)),
                 allow_active_workflow=bool(request.get("allow_active_workflow", False)),
                 require_robot_ui=bool(request.get("require_robot_ui", True)),
-                require_patrol_detector=bool(request.get("require_patrol_detector", False)),
             )
 
         if command == "cancel_workflow":
@@ -1190,13 +1185,25 @@ class WorkflowEngine:
             else:
                 enriched.setdefault("device", scanner.get("device", enriched.get("sensor", "camera")))
             enriched.setdefault("timeout_sec", scanner.get("timeout_sec", 5))
+            if enriched.get("_inventory_shelf_scan"):
+                enriched["_inventory_visual_detector"] = {
+                    "device": scanner.get("device"),
+                    "threshold": scanner.get("patrol_threshold", 0.70),
+                    "backend_base_url": (self.settings.get("backend", {}).get("base_url")
+                                         or self.settings.get("runtime", {}).get("backend_url")),
+                }
 
-        if step_type == "MOVE" and enriched.get("scan_while_moving"):
+        if step_type == "MOVE" and (
+            enriched.get("scan_while_moving")
+            or str(enriched.get("speed_mode", enriched.get("speed", ""))).upper() == "PATROL"
+        ):
             scanner = hardware.get("scanner", {})
-            enriched["_patrol_detector"] = {
+            enriched["_patrol_camera"] = {
                 "device": scanner.get("device"),
-                "threshold": scanner.get("patrol_threshold", 0.70),
             }
+            backend = self.settings.get("backend", {}).get("base_url") or self.settings.get("runtime", {}).get("backend_url")
+            if backend:
+                enriched.setdefault("backend_base_url", backend)
 
         if step_type == "WAIT":
             motion_safety = hardware.get("motion_safety")
@@ -1215,5 +1222,11 @@ class WorkflowEngine:
             backend = self.settings.get("backend", {})
             if backend.get("base_url"):
                 enriched.setdefault("backend_base_url", backend["base_url"])
+            if str(enriched.get("action", enriched.get("operation", ""))).upper() == "CAPTURE_PATROL_ENDPOINT":
+                scanner = hardware.get("scanner", {})
+                enriched["_patrol_capture"] = {
+                    "device": scanner.get("device"),
+                }
+                enriched.setdefault("timeout_sec", 55)
 
         return enriched

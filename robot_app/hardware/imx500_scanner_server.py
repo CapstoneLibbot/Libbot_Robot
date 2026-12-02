@@ -328,8 +328,6 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = {"status": "error", "message": "Request must be a JSON object."}
             elif payload.get("command") == "ping":
                 response = camera.probe()
-            elif payload.get("command") == "patrol_status":
-                response = camera.patrol_status()
             elif payload.get("command") == "patrol_begin":
                 response = camera.begin_patrol(payload.get("threshold"))
             elif payload.get("command") == "patrol_end":
