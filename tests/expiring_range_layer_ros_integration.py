@@ -107,16 +107,20 @@ def main():
             run(math.pi / 2, 1.3, 1)
             assert cost(0.7, 0) >= 80 and cost(0, 1.3) >= 80
             run(math.pi / 2, 1.3, 7)
-            assert cost(0.7, 0) < 80 and cost(0, 1.3) >= 80
+            assert cost(0.7, 0) >= 80 and cost(0, 1.3) >= 80, "out-of-view obstacle must remain"
             run(math.pi / 2, 1.3, 7, publish=False)
             assert cost(0, 1.3) >= 80, "missing stream should pause expiry"
             run(math.pi / 2, float("nan"), 7)
             assert cost(0, 1.3) >= 80, "invalid readings should pause expiry"
+            run(0, 1.3, 3)
+            assert cost(0.7, 0) < 80, "valid observation through old obstacle should clear it"
             run(0, 0.3, 2, max_range=0.5)
             assert cost(0.3, 0) >= 80, "obstacle inside 50 cm must be marked"
+            run(math.pi / 2, 0.35, 7, max_range=0.5)
+            assert cost(0.3, 0) >= 80, "turning away must not erase the nearby obstacle"
             run(0, 0.5, 2, max_range=0.5)
             assert cost(0.3, 0) < 80, "valid reading past 50 cm should clear the near cone"
-            print("PASS: old observation expired; valid, missing and invalid streams handled")
+            print("PASS: obstacle retained outside view and cleared only by valid observations")
         finally:
             node.destroy_node()
             rclpy.shutdown()

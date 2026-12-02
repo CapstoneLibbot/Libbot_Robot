@@ -97,6 +97,10 @@ public:
           confirmed_[i] = Clock::time_point{};
           continue;
         }
+        if (cost > mark) {
+          confirmed_[i] = now;
+          continue;
+        }
         double wx, wy;
         mapToWorld(cx, cy, wx, wy);
         bool observed = false;
