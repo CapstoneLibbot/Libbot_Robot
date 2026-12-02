@@ -623,8 +623,10 @@ class WorkflowEngine:
             execution = self.executions.get(execution_id)
             if execution is None:
                 return
+            step_run_id = str(uuid.uuid4())
             execution.update({
                 "current_step": str(step_def.get("id", step_def.get("name", ""))),
+                "current_step_run_id": step_run_id,
                 "current_step_name": str(step_def.get("name", step_def.get("id", ""))),
                 "current_step_type": step_type,
                 "expected_event_type": (
@@ -658,6 +660,7 @@ class WorkflowEngine:
             "runtimeId": execution.get("runtime_id") or self.context.get("runtime_id"),
             "status": status,
             "stepId": execution.get("current_step"),
+            "stepRunId": execution.get("current_step_run_id"),
             "stepName": execution.get("current_step_name"),
             "stepType": execution.get("current_step_type"),
             "expectedEventType": execution.get("expected_event_type"),

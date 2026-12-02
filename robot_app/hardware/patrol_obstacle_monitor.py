@@ -12,10 +12,9 @@ from hardware.patrol_evidence import PatrolEvidenceUploader
 
 
 class PatrolObstacleMonitor:
-    """Reports a continuous Nav2 STOP episode during patrol."""
+    """Reports a continuous Nav2 collision-monitor episode during patrol."""
 
     BLOCKED_AFTER_SEC = 30.0
-    STOP_ACTION_TYPE = 1
     POLL_INTERVAL_SEC = 0.2
     RETRY_INTERVAL_SEC = 10.0
 
@@ -52,38 +51,57 @@ class PatrolObstacleMonitor:
         self._thread.start()
 
     def stop(self) -> None:
+        # Stop polling after the current blocked episode clears or its 30-second
+        # evidence attempt finishes. This prevents MOVE from advancing the patrol
+        # before an already-active obstruction has had time to be reported.
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=self.BLOCKED_AFTER_SEC + 70.0)
 
     def _run(self) -> None:
         blocked_since: Optional[float] = None
         reported = False
         evidence_id: Optional[str] = None
         retry_at = 0.0
-        while not self._stop.is_set():
+        while True:
             state = self.runtime_gateway.get_collision_monitor_state()
             now = time.monotonic()
-            if not state.get("active") or state.get("action_type") != self.STOP_ACTION_TYPE:
+            # RuntimeGateway marks both STOP and APPROACH as active. The robot's
+            # Collision Monitor is configured with APPROACH, so checking only
+            # the STOP action type would continually reset this timer.
+            if not state.get("active"):
                 blocked_since = None
                 reported = False
                 evidence_id = None
                 retry_at = 0.0
+                if self._stop.is_set():
+                    return
                 self._stop.wait(self.POLL_INTERVAL_SEC)
                 continue
 
             if blocked_since is None:
                 blocked_since = now
                 evidence_id = str(uuid.uuid4())
-            if now - blocked_since >= self.BLOCKED_AFTER_SEC and not reported and now >= retry_at:
+            finish_requested = self._stop.is_set()
+            if now - blocked_since >= self.BLOCKED_AFTER_SEC and not reported \
+                    and (now >= retry_at or finish_requested):
                 try:
                     self._record_obstruction(evidence_id or str(uuid.uuid4()))
                     reported = True
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = f"Patrol obstruction report failed: {exc}"
+                    if self._stop.is_set():
+                        return
                     retry_at = now + self.RETRY_INTERVAL_SEC
-            self._stop.wait(self.POLL_INTERVAL_SEC)
+                if self._stop.is_set():
+                    return
+            if self._stop.is_set() and reported:
+                return
+            if finish_requested:
+                time.sleep(self.POLL_INTERVAL_SEC)
+            else:
+                self._stop.wait(self.POLL_INTERVAL_SEC)
 
     def _record_obstruction(self, evidence_id: str) -> None:
         observed_at = datetime.now(timezone.utc).isoformat()
