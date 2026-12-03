@@ -38,6 +38,11 @@ class PatrolEvidenceUploader:
         endpoint_name: Optional[str] = None,
         message: Optional[str] = None,
         notify_librarian: bool = False,
+        object_label: Optional[str] = None,
+        confidence: Optional[float] = None,
+        sensor_sources: Optional[list[str]] = None,
+        robot_pose: Optional[Dict[str, Any]] = None,
+        classification_error: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not self.backend_base_url or not self.job_id or not self.execution_id:
             raise ValueError("Patrol evidence requires backend, job and execution identifiers.")
@@ -59,6 +64,11 @@ class PatrolEvidenceUploader:
             "imageBase64": base64.b64encode(image).decode("ascii") if image is not None else None,
             "message": message,
             "notifyLibrarian": notify_librarian,
+            "objectLabel": object_label,
+            "confidence": confidence,
+            "sensorSources": sensor_sources,
+            "robotPose": robot_pose,
+            "classificationError": classification_error,
         }
         recorded = self._json_request(
             f"{self.backend_base_url}/api/workflow-data/patrol/evidence",

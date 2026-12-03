@@ -145,6 +145,7 @@ class RobotRuntimeGateway:
         self._collision_monitor_polygon_name = ""
         self._collision_monitor_last_update: Optional[float] = None
         self._patrol_range_samples: Dict[str, tuple[float, float, float]] = {}
+        self._patrol_lidar_samples: Dict[str, tuple[float, float]] = {}
         self._patrol_command = (0.0, 0.0, 0.0)
         self._patrol_command_at: Optional[float] = None
         self._localization_attempt_start_stamp_ns = 0
@@ -2564,7 +2565,21 @@ class RobotRuntimeGateway:
                 self._localization_condition.notify_all()
 
     def _on_scan(self, message: Any) -> None:
+        sectors: Dict[str, list[float]] = {name: [] for name in ("front", "left", "rear", "right")}
+        centers = {"front": 0.0, "left": math.pi / 2, "rear": math.pi, "right": -math.pi / 2}
+        for index, value in enumerate(getattr(message, "ranges", ())):
+            value = float(value)
+            if math.isinf(value) and value > 0:
+                value = float(message.range_max)
+            if not math.isfinite(value) or value < float(message.range_min) or value > float(message.range_max):
+                continue
+            angle = float(message.angle_min) + index * float(message.angle_increment)
+            for name, center in centers.items():
+                if abs(math.atan2(math.sin(angle - center), math.cos(angle - center))) <= math.pi / 6:
+                    sectors[name].append(value)
+        now = time.monotonic()
         with self._lock:
+            self._patrol_lidar_samples = {name: (min(values), now) for name, values in sectors.items() if values}
             self._last_scan_monotonic = time.monotonic()
             stamp = getattr(getattr(message, "header", None), "stamp", None)
             self._last_scan_ros_stamp_ns = (
@@ -2606,22 +2621,21 @@ class RobotRuntimeGateway:
                 if abs(wz) > 0.10: selected.extend(("front", "rear", "left", "right"))
                 directions = tuple(dict.fromkeys(selected))
             samples = [self._patrol_range_samples.get(name) for name in directions]
-            fresh = bool(directions) and all(
-                sample is not None and now - sample[2] <= 1.0
-                and math.isfinite(sample[0]) and sample[0] >= sample[1]
-                for sample in samples
-            )
-            blocked = tuple(
-                name for name, sample in zip(directions, samples)
-                if sample is None or now - sample[2] > 1.0
-                or not math.isfinite(sample[0]) or sample[0] < sample[1]
-                or sample[0] < 0.5
-            )
-            confirmed = any(
-                sample is not None and now - sample[2] <= 1.0
-                and math.isfinite(sample[0]) and sample[1] <= sample[0] < 0.5
-                for sample in samples
-            )
+            lidar = [self._patrol_lidar_samples.get(name) for name in directions]
+            sonar_valid = [sample is not None and now - sample[2] <= 1.0
+                           and math.isfinite(sample[0]) and sample[0] >= sample[1]
+                           for sample in samples]
+            lidar_valid = [sample is not None and now - sample[1] <= 1.0 for sample in lidar]
+            fresh = bool(directions) and all(a or b for a, b in zip(sonar_valid, lidar_valid))
+            blocked = tuple(name for name, sample, valid, laser, laser_valid in
+                            zip(directions, samples, sonar_valid, lidar, lidar_valid)
+                            if (valid and sample[0] < 0.5) or (laser_valid and laser[0] < 0.5))
+            confirmed = bool(blocked)
+            sources = []
+            if any(valid and sample[0] < 0.5 for sample, valid in zip(samples, sonar_valid)):
+                sources.append("HC-SR04")
+            if any(valid and sample[0] < 0.5 for sample, valid in zip(lidar, lidar_valid)):
+                sources.append("LiDAR")
             stopped = (
                 self._last_odom_monotonic is not None
                 and now - self._last_odom_monotonic <= 1.0
@@ -2630,7 +2644,7 @@ class RobotRuntimeGateway:
                 and abs(self.twist["angularZ"]) < 0.05
             )
             return {"active": bool(blocked), "fresh": fresh, "confirmed": confirmed,
-                    "directions": blocked, "stopped": stopped}
+                    "directions": blocked, "stopped": stopped, "sources": sources, "pose": dict(self.pose)}
 
     def get_collision_monitor_state(self) -> Dict[str, Any]:
         """Return a fresh Nav2 collision state; STOP and APPROACH mean an obstruction is active."""

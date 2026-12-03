@@ -173,3 +173,16 @@ build lại theo lệnh phía trên rồi `source /ros2_ws/install/setup.bash`; 
 controller báo không tìm thấy `OmniConstraintCritic` hoặc `MecanumCritic`, kiểm
 tra log build và log khởi động `controller_server`. Để chạy không có giao diện,
 thêm `use_rviz:=false`.
+# Nhận diện vật cản khi tuần tra
+
+Camera service cần gói `imx500-models` trên Raspberry Pi OS. Mặc định hệ thống
+dùng `/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk`;
+có thể đặt `LIBOT_IMX500_OBSTACLE_MODEL` và `LIBOT_IMX500_OBSTACLE_THRESHOLD`
+(mặc định `0.55`) trong `/etc/libot/imx500-camera.env`, sau đó khởi động lại
+`libot-imx500-camera.service`. Scanner QR và nhận diện sách nghiêng vẫn dùng
+camera service hiện có.
+
+Phân loại vật cản chỉ là dự đoán: hệ thống ghép một đối tượng duy nhất ở giữa
+ảnh với vật cản phía trước, không đo độ sâu từ camera. Những trường hợp khác
+được ghi là không xác định. Cần xác minh góc lắp camera và LiDAR, ngưỡng 0,5 m,
+vùng quét, costmap và đường tránh trên robot thật trước khi vận hành.

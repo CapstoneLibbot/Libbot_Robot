@@ -52,8 +52,11 @@ class CameraFrames:
         self._frame: Any = None
         self._jpeg: bytes | None = None
         self._sequence = 0
+        self._obstacle_detections: list[dict[str, Any]] = []
+        self._obstacle_model_error: str | None = None
         self._error: str | None = None
         self.patrol_threshold = min(max(float(patrol_threshold), 0.0), 1.0)
+        self.obstacle_threshold = min(max(float(os.getenv("LIBOT_IMX500_OBSTACLE_THRESHOLD", "0.55")), 0.0), 1.0)
         self.patrol_consecutive_frames = max(int(patrol_consecutive_frames), 1)
         self.patrol_rearm_clear_sec = max(float(patrol_rearm_clear_sec), 0.1)
         self._patrol_request_lock = threading.Lock()
@@ -174,6 +177,30 @@ class CameraFrames:
         sequence, _, jpeg = self.wait_for_frame(timeout=5.0)
         return {"status": "captured", "sequence": sequence, "image_base64": base64.b64encode(jpeg).decode("ascii")}
 
+    def capture_obstacle(self) -> dict[str, Any]:
+        with self._condition:
+            sequence = self._sequence
+        deadline = time.monotonic() + 8.0
+        result = None
+        while time.monotonic() < deadline:
+            try:
+                self.wait_for_frame(after_sequence=sequence, timeout=max(0.1, deadline - time.monotonic()))
+            except TimeoutError:
+                if result is None:
+                    raise
+                break
+            with self._condition:
+                sequence = self._sequence
+                result = {"status": "captured", "sequence": sequence,
+                          "image_base64": base64.b64encode(self._jpeg).decode("ascii"),
+                          "detections": list(self._obstacle_detections), "width": self.width,
+                          "model_error": self._obstacle_model_error}
+            if not result["model_error"] or "unavailable (ValueError)" not in result["model_error"]:
+                break
+        if result is None:
+            raise TimeoutError("No camera frame available for obstacle evidence.")
+        return result
+
     def scan(
         self,
         timeout_sec: float,
@@ -232,7 +259,25 @@ class CameraFrames:
             cameras = _imx500_cameras()
             if not cameras:
                 raise RuntimeError("No IMX500 AI Camera was detected.")
-            camera = Picamera2(cameras[0][0])
+            detector = None
+            intrinsics = None
+            try:
+                from picamera2.devices import IMX500
+                from picamera2.devices.imx500 import NetworkIntrinsics
+                model = os.getenv("LIBOT_IMX500_OBSTACLE_MODEL", "/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk")
+                detector = IMX500(model)
+                intrinsics = detector.network_intrinsics or NetworkIntrinsics()
+                intrinsics.task = "object detection"
+                if intrinsics.labels is None:
+                    from pathlib import Path
+                    intrinsics.labels = Path(__file__).with_name("coco_labels.txt").read_text(encoding="utf-8").splitlines()
+                intrinsics.update_with_defaults()
+                camera_index = detector.camera_num
+            except Exception as exc:
+                self._obstacle_model_error = f"IMX500 obstacle model unavailable ({type(exc).__name__})."
+                detector = None
+                camera_index = cameras[0][0]
+            camera = Picamera2(camera_index)
             camera.configure(camera.create_preview_configuration(
                 # Picamera2's RGB888 array is BGR-ordered; BGR888 yields RGB bytes for Pillow.
                 main={"size": (self.width, self.height), "format": "BGR888"}
@@ -243,6 +288,33 @@ class CameraFrames:
                 request = camera.capture_request()
                 try:
                     frame = request.make_array("main")
+                    detections = []
+                    model_error = self._obstacle_model_error
+                    if detector is not None:
+                        try:
+                            metadata = request.get_metadata()
+                            outputs = detector.get_outputs(metadata, add_batch=True)
+                            if outputs is None:
+                                raise ValueError("Inference output unavailable for this frame")
+                            labels = intrinsics.labels
+                            if intrinsics.ignore_dash_labels:
+                                labels = [label for label in labels if label and label != "-"]
+                            boxes, scores, classes = outputs[0][0], outputs[1][0], outputs[2][0]
+                            input_w, input_h = detector.get_input_size()
+                            if intrinsics.bbox_normalization:
+                                boxes = boxes / input_h
+                            if intrinsics.bbox_order == "xy":
+                                boxes = boxes[:, [1, 0, 3, 2]]
+                            for box, score, category in zip(boxes, scores, classes):
+                                score, category = float(score), int(category)
+                                if score < self.obstacle_threshold or not 0 <= category < len(labels) or labels[category] == "-":
+                                    continue
+                                x, y, w, h = detector.convert_inference_coords(box, metadata, camera)
+                                detections.append({"label": labels[category], "confidence": score,
+                                                   "box": [int(x), int(y), int(w), int(h)]})
+                            model_error = None
+                        except Exception as exc:
+                            model_error = f"IMX500 inference unavailable ({type(exc).__name__})."
                 finally:
                     request.release()
                 output = io.BytesIO()
@@ -251,6 +323,8 @@ class CameraFrames:
                 with self._condition:
                     self._frame = frame
                     self._jpeg = jpeg
+                    self._obstacle_detections = detections
+                    self._obstacle_model_error = model_error
                     self._sequence += 1
                     self._condition.notify_all()
                 self._stop.wait(max(0.0, (1.0 / self.fps) - (time.monotonic() - captured_at)))
@@ -336,6 +410,8 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = camera.next_patrol_detection()
             elif payload.get("command") == "patrol_detection_ack":
                 response = camera.acknowledge_patrol_detection(str(payload.get("observation_id", "")))
+            elif payload.get("command") == "capture_obstacle":
+                response = camera.capture_obstacle()
             elif payload.get("command") == "capture":
                 response = camera.capture()
             elif payload.get("command") == "scan":

@@ -328,6 +328,7 @@ class MoveStep(BaseStep):
         patrol_obstacle_monitor_factory = None
         patrol_obstacle_start_error = None
         patrol_obstacle_reporting_error = None
+        incident_latch = {}
         camera_config = self.config.get("_patrol_camera")
         if (self.scan_while_moving or self.speed_mode == "PATROL") \
                 and str(context.get("runtime_id", "real")).lower() == "real" \
@@ -351,6 +352,7 @@ class MoveStep(BaseStep):
                     waypoint=requested_target,
                     runtime_gateway=self.runtime_gateway,
                     on_blocked=self.navigation.stop,
+                    incident_latch=incident_latch,
                 )
                 patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
                 self._patrol_obstacle_monitor = patrol_obstacle_monitor
