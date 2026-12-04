@@ -329,6 +329,7 @@ class MoveStep(BaseStep):
         patrol_obstacle_start_error = None
         patrol_obstacle_reporting_error = None
         incident_latch = {}
+        patrol_deadline = started_at + float(self.timeout_sec or 60.0)
         camera_config = self.config.get("_patrol_camera")
         if (self.scan_while_moving or self.speed_mode == "PATROL") \
                 and str(context.get("runtime_id", "real")).lower() == "real" \
@@ -336,6 +337,9 @@ class MoveStep(BaseStep):
                 and callable(getattr(self.runtime_gateway, "get_patrol_obstacle_state", None)):
             try:
                 from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
+                begin_tracking = getattr(self.runtime_gateway, "start_patrol_obstacle_tracking", None)
+                if callable(begin_tracking):
+                    begin_tracking(requested_target)
                 camera_config = camera_config if isinstance(camera_config, dict) else {}
                 patrol_obstacle_monitor_factory = lambda: PatrolObstacleMonitor(
                     scanner_device=str(camera_config.get("device") or ""),
@@ -353,6 +357,7 @@ class MoveStep(BaseStep):
                     runtime_gateway=self.runtime_gateway,
                     on_blocked=self.navigation.stop,
                     incident_latch=incident_latch,
+                    deadline=patrol_deadline,
                 )
                 patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
                 self._patrol_obstacle_monitor = patrol_obstacle_monitor
@@ -365,7 +370,15 @@ class MoveStep(BaseStep):
                 begin_capture()
                 capture_started = True
         try:
+            patrol_retries = 0
             while True:
+                if patrol_obstacle_monitor_factory is not None:
+                    remaining = patrol_deadline - time.monotonic()
+                    if remaining <= 0:
+                        nav_result = {"move_status": "FAILED", "nav2_result_code": "TIMEOUT", "message": "Patrol MOVE deadline exceeded."}
+                        break
+                    goal["timeout_sec"] = remaining
+                    goal["deadline_monotonic"] = patrol_deadline
                 nav_result = self.navigation.navigate(goal)
                 if patrol_obstacle_monitor is None:
                     break
@@ -379,6 +392,11 @@ class MoveStep(BaseStep):
                     and patrol_obstacle_monitor_factory is not None
                 )
                 if not retry_navigation:
+                    break
+                patrol_retries += 1
+                if patrol_retries > 3 or time.monotonic() >= patrol_deadline:
+                    nav_result = {"move_status": "FAILED", "nav2_result_code": "PATROL_REPLAN_LIMIT",
+                                  "message": "Patrol could not safely reach the endpoint after replanning."}
                     break
                 try:
                     patrol_obstacle_monitor = patrol_obstacle_monitor_factory()

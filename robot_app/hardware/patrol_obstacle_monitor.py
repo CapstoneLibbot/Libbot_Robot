@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import threading
 import time
 import uuid
@@ -30,6 +31,7 @@ class PatrolObstacleMonitor:
         runtime_gateway: Any,
         on_blocked: Optional[Callable[[], bool]] = None,
         incident_latch: Optional[dict] = None,
+        deadline: Optional[float] = None,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
@@ -41,11 +43,14 @@ class PatrolObstacleMonitor:
         self.runtime_gateway = runtime_gateway
         self.on_blocked = on_blocked
         self.incident_latch = incident_latch if incident_latch is not None else {}
+        self.deadline = deadline
         self._stop = threading.Event()
         self._abort = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.interrupted_event = threading.Event()
         self.last_error: Optional[str] = None
+        self._saw_ready = False
+        self._last_unavailable_reason: Optional[str] = None
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -56,45 +61,50 @@ class PatrolObstacleMonitor:
         self._thread.start()
 
     def stop(self) -> None:
-        # A canceled Nav2 goal must not be resumed while an obstacle remains.
+        # Finish the stop-and-evidence phase before a canceled goal is retried.
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
+        if not self._saw_ready and not self.last_error and not self._abort.is_set():
+            self.last_error = self._last_unavailable_reason or "LiDAR obstacle monitoring did not become ready."
 
     def abort(self) -> None:
         """Allow an operator's workflow cancellation to interrupt the wait."""
         self._abort.set()
 
     def _run(self) -> None:
-        directions = None
         blocked_since = None
         evidence_id = None
         initial_state = None
         cancel_requested = False
         recorded = False
         next_cancel_at = 0.0
+        unavailable_since = None
         while not self._abort.is_set():
-            state = self.runtime_gateway.get_patrol_obstacle_state(directions)
+            state = self.runtime_gateway.get_patrol_obstacle_state()
             now = time.monotonic()
-            if directions is None:
-                latched = self.incident_latch.get("directions")
-                if latched:
-                    previous = self.runtime_gateway.get_patrol_obstacle_state(tuple(latched))
-                    if previous.get("fresh") and not previous.get("active"):
-                        self.incident_latch.clear()
-                    elif set(state.get("directions") or ()).intersection(latched):
+            if self.deadline is not None and now >= self.deadline:
+                self.last_error = self.last_error or "Patrol obstacle monitoring exceeded the MOVE deadline."
+                return
+            if initial_state is None:
+                if not state.get("ready", True):
+                    self._last_unavailable_reason = state.get("reason") or "LiDAR obstacle monitoring unavailable."
+                    unavailable_since = unavailable_since or now
+                    if now - unavailable_since >= 3.0:
+                        self.last_error = self._last_unavailable_reason
+                else:
+                    self._saw_ready = True
+                    unavailable_since = None
+                point = state.get("point")
+                if state.get("confirmed") and isinstance(point, dict):
+                    prior = self.incident_latch.setdefault("points", [])
+                    if any(math.hypot(point["x"] - item["x"], point["y"] - item["y"]) <= 0.5 for item in prior):
                         if self._stop.is_set():
                             return
                         self._abort.wait(self.POLL_INTERVAL_SEC)
                         continue
-                if state.get("confirmed", state.get("fresh") and state.get("active")):
-                    directions = tuple(state.get("directions") or ())
-                    if not directions:
-                        self._abort.wait(self.POLL_INTERVAL_SEC)
-                        continue
                     evidence_id = str(uuid.uuid4())
                     initial_state = dict(state)
-                    self.incident_latch["directions"] = directions
                 else:
                     if self._stop.is_set():
                         return
@@ -107,6 +117,10 @@ class PatrolObstacleMonitor:
                     next_cancel_at = now + 1.0
                     if accepted:
                         self.interrupted_event.set()
+                        prior = self.incident_latch.setdefault("points", [])
+                        point = initial_state["point"]
+                        if not any(math.hypot(point["x"] - item["x"], point["y"] - item["y"]) <= 0.5 for item in prior):
+                            prior.append(dict(point))
                 except Exception as exc:
                     self.last_error = f"Could not pause navigation for patrol obstruction: {exc}"
             if self._stop.is_set() and not cancel_requested:
@@ -120,7 +134,7 @@ class PatrolObstacleMonitor:
                     except Exception as exc:
                         self.last_error = f"Patrol obstruction report failed: {exc}"
                     recorded = True
-                    state = self.runtime_gateway.get_patrol_obstacle_state(directions)
+                    state = self.runtime_gateway.get_patrol_obstacle_state()
                 # Do not reissue a goal while all relevant sensor data is stale.
                 if state.get("fresh"):
                     return
@@ -134,23 +148,16 @@ class PatrolObstacleMonitor:
         confidence = None
         error = None
         try:
-            capture = self.scanner.patrol_command("capture_obstacle", timeout_sec=12.0)
+            remaining = 12.0 if self.deadline is None else max(0.5, min(12.0, self.deadline - time.monotonic()))
+            capture = self.scanner.patrol_command("capture_obstacle", timeout_sec=remaining)
             if capture.get("status") != "captured":
                 raise RuntimeError(str(capture.get("message") or "Camera capture failed"))
             image = base64.b64decode(capture.get("image_base64", ""), validate=True)
             error = capture.get("model_error")
-            candidates = []
-            if tuple(state.get("directions") or ()) == ("front",):
-                for detection in capture.get("detections") or []:
-                    box = detection.get("box") or []
-                    if len(box) == 4 and box[0] <= capture.get("width", 1280) / 2 <= box[0] + box[2]:
-                        candidates.append(detection)
-            if len(candidates) == 1:
-                label = str(candidates[0].get("label") or "") or None
-                confidence = candidates[0].get("confidence") if label else None
         except Exception as exc:
             error = f"Camera capture failed ({type(exc).__name__})."
         name = label or "không xác định"
+        self.uploader.timeout_sec = 12.0 if self.deadline is None else max(0.5, min(12.0, self.deadline - time.monotonic()))
         result = self.uploader.upload_and_record(
             evidence_id=evidence_id, evidence_type="OBSERVATION", path_id=self.path_id,
             image=image, observed_at_utc=observed_at, category="OBSTACLE", severity="HIGH",

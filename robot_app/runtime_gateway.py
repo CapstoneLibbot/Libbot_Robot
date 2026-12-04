@@ -146,6 +146,15 @@ class RobotRuntimeGateway:
         self._collision_monitor_last_update: Optional[float] = None
         self._patrol_range_samples: Dict[str, tuple[float, float, float]] = {}
         self._patrol_lidar_samples: Dict[str, tuple[float, float]] = {}
+        self._patrol_scan: Any = None
+        self._patrol_scan_sequence = 0
+        self._patrol_evaluated_sequence = -1
+        self._patrol_candidate: Optional[Dict[str, float]] = None
+        self._patrol_candidate_frames = 0
+        self._patrol_plan_at: Optional[float] = None
+        self._patrol_tracking_started: Optional[float] = None
+        self._patrol_plan: list[Dict[str, float]] = []
+        self._patrol_target: Optional[Dict[str, float]] = None
         self._patrol_command = (0.0, 0.0, 0.0)
         self._patrol_command_at: Optional[float] = None
         self._localization_attempt_start_stamp_ns = 0
@@ -2580,6 +2589,8 @@ class RobotRuntimeGateway:
         now = time.monotonic()
         with self._lock:
             self._patrol_lidar_samples = {name: (min(values), now) for name, values in sectors.items() if values}
+            self._patrol_scan = message
+            self._patrol_scan_sequence += 1
             self._last_scan_monotonic = time.monotonic()
             stamp = getattr(getattr(message, "header", None), "stamp", None)
             self._last_scan_ros_stamp_ns = (
@@ -2602,40 +2613,37 @@ class RobotRuntimeGateway:
                 self._patrol_command = command
                 self._patrol_command_at = time.monotonic()
 
+    def start_patrol_obstacle_tracking(self, target: dict) -> None:
+        with self._lock:
+            self._patrol_tracking_started = time.monotonic()
+            self._patrol_target = {"x": float(target["x"]), "y": float(target["y"])}
+            self._patrol_candidate = None
+            self._patrol_candidate_frames = 0
+            self._patrol_evaluated_sequence = -1
+
+    def _patrol_scan_transforms(self, scan: Any) -> tuple[dict, dict]:
+        from rclpy.time import Time
+        stamp = Time.from_msg(scan.header.stamp)
+        if not scan.header.frame_id or stamp.nanoseconds == 0 or self._tf_buffer is None:
+            raise ValueError("LiDAR timestamp or transform is unavailable")
+        now_ns = self._node.get_clock().now().nanoseconds if self._node is not None else 0
+        if not now_ns or not -100_000_000 <= now_ns - stamp.nanoseconds <= 1_000_000_000:
+            raise ValueError("LiDAR timestamp is stale")
+        def pose(frame: str) -> dict:
+            transform = self._tf_buffer.lookup_transform("map", frame, stamp).transform
+            q = transform.rotation
+            return {"x": float(transform.translation.x), "y": float(transform.translation.y),
+                    "yaw": math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))}
+        return pose(scan.header.frame_id), pose("base_footprint")
+
     def get_patrol_obstacle_state(self, directions: Optional[tuple[str, ...]] = None) -> Dict[str, Any]:
-        """Read fresh sonars in the motion direction, or the latched blocked directions."""
+        """Detect reportable LiDAR obstacles; hardware safety is independent."""
         now = time.monotonic()
         with self._lock:
-            if directions is None:
-                if self._patrol_command_at is None or now - self._patrol_command_at > 2.0:
-                    # A blocked controller may never emit a nonzero command.
-                    # Patrols normally advance forward, so keep checking front.
-                    vx, vy, wz = (1.0, 0.0, 0.0)
-                else:
-                    vx, vy, wz = self._patrol_command
-                selected = []
-                if vx > 0.02: selected.append("front")
-                if vx < -0.02: selected.append("rear")
-                if vy > 0.02: selected.append("left")
-                if vy < -0.02: selected.append("right")
-                if abs(wz) > 0.10: selected.extend(("front", "rear", "left", "right"))
-                directions = tuple(dict.fromkeys(selected))
-            samples = [self._patrol_range_samples.get(name) for name in directions]
-            lidar = [self._patrol_lidar_samples.get(name) for name in directions]
-            sonar_valid = [sample is not None and now - sample[2] <= 1.0
-                           and math.isfinite(sample[0]) and sample[0] >= sample[1]
-                           for sample in samples]
-            lidar_valid = [sample is not None and now - sample[1] <= 1.0 for sample in lidar]
-            fresh = bool(directions) and all(a or b for a, b in zip(sonar_valid, lidar_valid))
-            blocked = tuple(name for name, sample, valid, laser, laser_valid in
-                            zip(directions, samples, sonar_valid, lidar, lidar_valid)
-                            if (valid and sample[0] < 0.5) or (laser_valid and laser[0] < 0.5))
-            confirmed = bool(blocked)
-            sources = []
-            if any(valid and sample[0] < 0.5 for sample, valid in zip(samples, sonar_valid)):
-                sources.append("HC-SR04")
-            if any(valid and sample[0] < 0.5 for sample, valid in zip(lidar, lidar_valid)):
-                sources.append("LiDAR")
+            scan, sequence, grid = self._patrol_scan, self._patrol_scan_sequence, self._map
+            scan_at, plan_at, tracking = self._last_scan_monotonic, self._patrol_plan_at, self._patrol_tracking_started
+            route, target = list(self._patrol_plan), self._patrol_target
+            localized = self.localization_state == "LOCALIZED" and self._active_map_id == self._navigation_map_id and self._active_map_id is not None
             stopped = (
                 self._last_odom_monotonic is not None
                 and now - self._last_odom_monotonic <= 1.0
@@ -2643,8 +2651,50 @@ class RobotRuntimeGateway:
                 and abs(self.twist["linearY"]) < 0.02
                 and abs(self.twist["angularZ"]) < 0.05
             )
-            return {"active": bool(blocked), "fresh": fresh, "confirmed": confirmed,
-                    "directions": blocked, "stopped": stopped, "sources": sources, "pose": dict(self.pose)}
+            fresh = scan is not None and scan_at is not None and now - scan_at <= 1.0
+        reason = None
+        if not fresh:
+            reason = "LiDAR data unavailable or stale"
+        elif not scan.ranges or sum(1 for value in scan.ranges if
+                                    (math.isinf(value) and value > 0) or
+                                    (math.isfinite(value) and scan.range_min <= value <= scan.range_max)) < len(scan.ranges) * 0.2:
+            reason = "LiDAR scan has insufficient valid readings"
+        elif not localized or grid is None:
+            reason = "Static map or localization unavailable"
+        elif (tracking is None or plan_at is None or plan_at < tracking or now - plan_at > 3.0 or len(route) < 2
+              or target is None or math.hypot(route[-1]["x"] - target["x"], route[-1]["y"] - target["y"]) > 0.35):
+            reason = "Current navigation route unavailable or stale"
+        candidate = None
+        robot_pose = None
+        if reason is None:
+            try:
+                from hardware.patrol_lidar import find_new_obstacle
+                sensor_pose, robot_pose = self._patrol_scan_transforms(scan)
+                margin = float(os.getenv("LIBOT_PATROL_STATIC_MARGIN_M", "0.15"))
+                if not math.isfinite(margin) or not 0 <= margin <= 1:
+                    raise ValueError("Invalid static map margin")
+                candidate = find_new_obstacle(scan, grid, route, sensor_pose, robot_pose, margin_m=margin)
+            except Exception as exc:
+                reason = f"LiDAR/map comparison unavailable ({type(exc).__name__})"
+        with self._lock:
+            if reason is not None:
+                self._patrol_candidate = None
+                self._patrol_candidate_frames = 0
+                self._patrol_evaluated_sequence = sequence
+            elif sequence != self._patrol_evaluated_sequence:
+                self._patrol_evaluated_sequence = sequence
+                if candidate is None:
+                    self._patrol_candidate_frames = 0
+                elif self._patrol_candidate is not None and math.hypot(candidate["x"] - self._patrol_candidate["x"], candidate["y"] - self._patrol_candidate["y"]) <= 0.25:
+                    self._patrol_candidate_frames += 1
+                else:
+                    self._patrol_candidate_frames = 1
+                self._patrol_candidate = candidate
+            confirmed = reason is None and self._patrol_candidate_frames >= 3
+            point = dict(self._patrol_candidate) if confirmed and self._patrol_candidate else None
+        return {"active": bool(point), "fresh": fresh, "ready": reason is None, "reason": reason,
+                "confirmed": bool(point), "point": point, "stopped": stopped,
+                "sources": ["LiDAR"] if point else [], "pose": robot_pose}
 
     def get_collision_monitor_state(self) -> Dict[str, Any]:
         """Return a fresh Nav2 collision state; STOP and APPROACH mean an obstruction is active."""
@@ -2769,6 +2819,10 @@ class RobotRuntimeGateway:
         points = [{"x": float(p.pose.position.x), "y": float(p.pose.position.y)} for p in message.poses]
         with self._lock:
             self.planned_path = points[:500]
+            valid = (getattr(getattr(message, "header", None), "frame_id", "") == "map"
+                     and 2 <= len(points) <= 10000 and all(math.isfinite(p["x"]) and math.isfinite(p["y"]) for p in points))
+            self._patrol_plan = points if valid else []
+            self._patrol_plan_at = time.monotonic() if valid else None
 
     def _on_battery(self, message: Any) -> None:
         percentage = float(message.percentage)

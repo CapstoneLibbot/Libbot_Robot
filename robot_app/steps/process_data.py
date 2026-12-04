@@ -170,7 +170,13 @@ class ProcessDataStep(BaseStep):
                 "GENERATE_PATROL_REPORT",
             }:
                 self._require_base_url(base_url)
-                action_payload = payload if isinstance(payload, dict) else {}
+                action_payload = dict(payload) if isinstance(payload, dict) else {}
+                if self.operation == "UPDATE_PATH_COVERAGE":
+                    action_payload["status"] = "AUTO"
+                    action_payload["move_status"] = context.get("move_status")
+                    action_payload["move_message"] = context.get("move_message")
+                if self.operation == "GENERATE_PATROL_REPORT":
+                    action_payload.setdefault("target_endpoints", context.get("target_endpoints"))
                 action_response = self._json_request(
                     f"{base_url}/api/workflow-data/patrol/actions",
                     method="POST",

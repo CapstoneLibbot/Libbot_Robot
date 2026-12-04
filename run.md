@@ -182,7 +182,7 @@ có thể đặt `LIBOT_IMX500_OBSTACLE_MODEL` và `LIBOT_IMX500_OBSTACLE_THRESH
 `libot-imx500-camera.service`. Scanner QR và nhận diện sách nghiêng vẫn dùng
 camera service hiện có.
 
-Phân loại vật cản chỉ là dự đoán: hệ thống ghép một đối tượng duy nhất ở giữa
-ảnh với vật cản phía trước, không đo độ sâu từ camera. Những trường hợp khác
-được ghi là không xác định. Cần xác minh góc lắp camera và LiDAR, ngưỡng 0,5 m,
-vùng quét, costmap và đường tránh trên robot thật trước khi vận hành.
+Vật cản tuần tra được xác nhận từ LiDAR, bản đồ tĩnh và tuyến Nav2. Dung sai
+so với vật đã có trên bản đồ mặc định là 0,15 m; cấu hình biến môi trường
+`LIBOT_PATROL_STATIC_MARGIN_M` trong môi trường chạy robot app để hiệu chỉnh.
+Khi thiếu dữ liệu LiDAR, vị trí, TF hoặc tuyến.
