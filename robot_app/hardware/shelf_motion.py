@@ -15,6 +15,27 @@ def _uncertain_shelf_face(exc: RuntimeError) -> bool:
     return str(exc) in ("Shelf face is not visible with sufficient LiDAR points", "Multiple possible shelf faces")
 
 
+def _consistent_shelf_window(samples: Any) -> list[dict]:
+    """Accept a supported, conservative cluster despite occasional high outliers."""
+    if len(samples) < 5:
+        return []
+    clusters = []
+    for reference in samples:
+        cluster = [item for item in samples
+                   if 0 <= item["clearance_m"] - reference["clearance_m"] <= 0.04
+                   and abs(item["normal_y"] - reference["normal_y"]) <= 0.1]
+        if len(cluster) >= 5:
+            median = statistics.median(item["clearance_m"] for item in cluster)
+            clusters.append((median, cluster))
+    if not clusters:
+        return []
+    median, cluster = min(clusters, key=lambda item: item[0])
+    # A closer unexplained return could be a different surface or an obstacle.
+    if any(item["clearance_m"] < median - 0.04 for item in samples):
+        return []
+    return cluster
+
+
 def shift_scan_path(context: Any, dx: float, dy: float) -> tuple[float, float]:
     """Shift only perpendicular to a two-endpoint shelf's scan direction."""
     start, end = context.get("inventory_scan_start"), context.get("inventory_scan_end")
@@ -47,6 +68,27 @@ def _shelf_velocity(lateral: float, heading: float, lateral_tolerance: float,
     if abs(heading) > heading_tolerance:
         return 0.0, _bounded_correction(heading, heading_tolerance, 0.8, min_angular_speed, 0.15)
     return _bounded_correction(lateral, lateral_tolerance, 1.2, min_speed, max_speed), 0.0
+
+
+def _scan_line_normal(shelf_heading: float, start: Any, end: Any) -> tuple[float, float]:
+    if isinstance(start, dict) and isinstance(end, dict):
+        tx, ty = float(end["x"]) - float(start["x"]), float(end["y"]) - float(start["y"])
+        length = math.hypot(tx, ty)
+        if length > 1e-9:
+            return -ty / length, tx / length
+    return math.cos(shelf_heading), math.sin(shelf_heading)
+
+
+def _scan_line_deviation(dx: float, dy: float, shelf_heading: float, start: Any, end: Any) -> float:
+    """Measure cross-track error against the configured line, not robot yaw."""
+    nx, ny = _scan_line_normal(shelf_heading, start, end)
+    return nx * dx + ny * dy
+
+
+def _scan_forward_correction(deviation: float, nx: float, ny: float, yaw: float) -> float:
+    """Gently steer towards the scan line after checking shelf clearance."""
+    error = deviation * (nx * math.cos(yaw) + ny * math.sin(yaw))
+    return _bounded_correction(error, 0.015, 0.8, 0.01, 0.05)
 
 
 class ShelfMotionController:
@@ -195,11 +237,11 @@ class ShelfMotionController:
         publisher = node.create_publisher(Twist, "/cmd_vel_nav", 10)
         client = node.create_client(GetState, "/collision_monitor/get_state")
         deadline = time.monotonic() + timeout
-        last_sequence, stable_count, previous = -1, 0, None
+        last_sequence = -1
         stable_since = None
         uncertain_since = None
         last_sample_at, last_command_speed = None, 0.0
-        clearance_samples = deque(maxlen=5)
+        face_samples = deque(maxlen=9)
         last_pose = start_pose
         last_time = time.monotonic()
         distance_travelled = 0.0
@@ -247,8 +289,8 @@ class ShelfMotionController:
                         raise
                     publisher.publish(Twist())
                     last_command_speed = 0.0
-                    stable_count, previous, stable_since = 0, None, None
-                    clearance_samples.clear()
+                    stable_since = None
+                    face_samples.clear()
                     if uncertain_since is None:
                         self.wait_stopped(context)
                         uncertain_since = time.monotonic()
@@ -264,17 +306,14 @@ class ShelfMotionController:
                     continue
                 last_sequence = sequence
                 last_sample_at = now
-                if previous and abs(face["clearance_m"] - previous["clearance_m"]) <= 0.04 and abs(face["normal_y"] - previous["normal_y"]) <= 0.1:
-                    stable_count += 1
-                else:
-                    stable_count = 1
-                    clearance_samples.clear()
-                previous = face
-                clearance_samples.append(face["clearance_m"])
-                if stable_count < 3 or len(clearance_samples) < 5:
+                face_samples.append(face)
+                consistent = _consistent_shelf_window(face_samples)
+                if not consistent:
                     last_command_speed = 0.0
+                    stable_since = None
                     publisher.publish(Twist())
                     continue
+                clearance_samples = [item["clearance_m"] for item in consistent]
                 error = statistics.median(clearance_samples) - target
                 if abs(error) <= tolerance:
                     last_command_speed = 0.0
@@ -289,9 +328,14 @@ class ShelfMotionController:
                             if not _uncertain_shelf_face(exc):
                                 raise
                             # Stay stopped and require a new stable window.
-                            stable_count, previous, stable_since = 0, None, None
-                            clearance_samples.clear()
+                            stable_since = None
+                            face_samples.clear()
                             uncertain_since = time.monotonic()
+                            continue
+                        if (abs(verified["clearance_m"] - statistics.median(clearance_samples)) > 0.04
+                                or abs(verified["normal_y"] - statistics.median(item["normal_y"] for item in consistent)) > 0.1):
+                            stable_since = None
+                            face_samples.clear()
                             continue
                         clearance_samples.append(verified["clearance_m"])
                         verified_clearance = statistics.median(clearance_samples)
@@ -438,8 +482,12 @@ class ShelfMotionController:
                 forward = math.cos(yaw) * dx + math.sin(yaw) * dy
                 lateral = -math.sin(yaw) * dx + math.cos(yaw) * dy
                 last_errors = (forward, lateral, heading_error)
-                if abs(forward) > 0.08:
-                    raise RuntimeError("Robot deviated from the configured shelf scan line.")
+                line_deviation = _scan_line_deviation(dx, dy, target["theta"],
+                                                       context.get("inventory_scan_start"),
+                                                       context.get("inventory_scan_end"))
+                if abs(line_deviation) > 0.08:
+                    raise RuntimeError(f"Robot deviated from the configured shelf scan line. "
+                                       f"Cross-track error: {line_deviation:.4f} m (limit 0.0800 m).")
                 if abs(lateral) <= lateral_tolerance and abs(heading_error) <= heading_tolerance:
                     return
                 msg = Twist()
@@ -447,6 +495,12 @@ class ShelfMotionController:
                     lateral, heading_error, lateral_tolerance, heading_tolerance,
                     min_speed, speed, min_angular_speed,
                 )
+                if context.get("_inventory_alignment_active") and msg.angular.z == 0.0:
+                    nx, ny = _scan_line_normal(target["theta"], context.get("inventory_scan_start"),
+                                                context.get("inventory_scan_end"))
+                    msg.linear.x = _scan_forward_correction(line_deviation, nx, ny, yaw)
+                    if abs(line_deviation) > 0.03:
+                        msg.linear.y = max(-0.10, min(0.10, msg.linear.y))
                 publisher.publish(msg)
             details = ""
             if last_errors is not None:

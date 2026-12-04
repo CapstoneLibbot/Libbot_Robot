@@ -1,12 +1,15 @@
 import math
+import json
 import sys
 import threading
 import types
+from pathlib import Path
+from collections import deque
 
 import pytest
 
 from core.context import RobotContext
-from hardware.shelf_motion import ShelfMotionController, shift_scan_path
+from hardware.shelf_motion import ShelfMotionController, shift_scan_path, _consistent_shelf_window
 from steps.move import MoveStep
 
 
@@ -20,6 +23,104 @@ def test_shifted_path_preserves_endpoint_metadata_and_database_values():
     assert context.get("inventory_scan_start") == {**start, "x": 0.1, "y": 1.0}
     assert context.get("inventory_scan_end") == {**end, "x": 0.1, "y": 2.0}
     assert start["x"] == end["x"] == 0.0
+
+
+def test_recorded_foreign_shelf_high_outliers_do_not_reset_every_window():
+    faces = json.loads((Path(__file__).parent / "fixtures" / "foreign_shelf_face_samples.json").read_text())
+    window = deque(maxlen=9)
+    clusters = []
+    for face in faces:
+        window.append(face)
+        cluster = _consistent_shelf_window(window)
+        if cluster:
+            clusters.append(cluster)
+    assert clusters
+    assert all(max(face["clearance_m"] for face in cluster) < 0.40 for cluster in clusters)
+
+
+def test_consistent_window_rejects_unexplained_nearer_return():
+    faces = [{"clearance_m": 0.44, "normal_y": 0.0} for _ in range(8)]
+    faces.append({"clearance_m": 0.32, "normal_y": 0.0})
+    assert _consistent_shelf_window(faces) == []
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("offset", [-0.04, 0.04])
+def test_scan_motion_reduces_drift_without_exceeding_limit(monkeypatch, direction, offset):
+    import hardware.shelf_motion as module
+
+    clock = VirtualClock()
+    monkeypatch.setattr(module, "time", clock)
+    state = types.SimpleNamespace(x=offset, y=0.0, vx=0.0, vy=0.0, max_x=abs(offset), commands=[])
+
+    class Twist:
+        def __init__(self):
+            self.linear = types.SimpleNamespace(x=0.0, y=0.0)
+            self.angular = types.SimpleNamespace(z=0.0)
+
+    class Publisher:
+        def publish(self, msg):
+            state.vx, state.vy = msg.linear.x, msg.linear.y
+            state.commands.append((state.vx, state.vy))
+
+    class Future:
+        def done(self): return True
+        def result(self): return types.SimpleNamespace(current_state=types.SimpleNamespace(label="active"))
+
+    class Node:
+        def create_publisher(self, *args): return Publisher()
+        def create_client(self, *args):
+            return types.SimpleNamespace(wait_for_service=lambda **_: True, call_async=lambda _: Future())
+        def destroy_node(self): pass
+
+    class Buffer:
+        def lookup_transform(self, *_):
+            stamp = types.SimpleNamespace(sec=int(clock.now), nanosec=int((clock.now % 1) * 1e9))
+            pose = types.SimpleNamespace(translation=types.SimpleNamespace(x=state.x, y=state.y),
+                                         rotation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))
+            return types.SimpleNamespace(header=types.SimpleNamespace(stamp=stamp), transform=pose)
+
+    def spin_once(_, timeout_sec):
+        clock.now += timeout_sec
+        # Simulate a sideways tracking bias whenever the robot is traversing.
+        state.x += (state.vx + (0.012 if state.vy else 0.0)) * timeout_sec
+        state.y += state.vy * timeout_sec
+        state.max_x = max(state.max_x, abs(state.x))
+
+    ros = types.ModuleType("rclpy")
+    ros.create_node, ros.spin_once = lambda *_: Node(), spin_once
+    ros_time = types.ModuleType("rclpy.time")
+    ros_time.Time = type("Time", (), {})
+    geometry = types.ModuleType("geometry_msgs.msg")
+    geometry.Twist = Twist
+    lifecycle = types.ModuleType("lifecycle_msgs.srv")
+    lifecycle.GetState = type("GetState", (), {"Request": type("Request", (), {})})
+    for name, value in (("rclpy", ros), ("rclpy.time", ros_time), ("geometry_msgs", types.ModuleType("geometry_msgs")),
+                        ("geometry_msgs.msg", geometry), ("lifecycle_msgs", types.ModuleType("lifecycle_msgs")),
+                        ("lifecycle_msgs.srv", lifecycle)):
+        monkeypatch.setitem(sys.modules, name, value)
+
+    class Gateway:
+        localization_state = "LOCALIZED"
+        _tf_buffer = Buffer()
+        _node = types.SimpleNamespace(get_clock=lambda: types.SimpleNamespace(
+            now=lambda: types.SimpleNamespace(nanoseconds=int(clock.now * 1e9))))
+        @property
+        def _last_scan_monotonic(self): return clock.now
+        def navigation_zone_blocking_action(self, *_): return None
+
+    controller = ShelfMotionController(Gateway(), {"speed_mps": 0.12, "segment_timeout_sec": 20})
+    checks = []
+    monkeypatch.setattr(controller, "_correct_scan_clearance", lambda *_: checks.append(True) and False)
+    ctx = RobotContext()
+    ctx.update_variables({"_inventory_alignment_active": True,
+                          "inventory_scan_start": {"x": 0.0, "y": 0.0},
+                          "inventory_scan_end": {"x": 0.0, "y": direction * 0.5}})
+    controller.move_to({"x": 0.0, "y": direction * 0.5, "theta": 0.0}, ctx)
+    assert checks and any(abs(vx) > 0 for vx, _ in state.commands)
+    assert abs(state.x) < abs(offset)
+    assert state.max_x < 0.08
+    assert state.vx == state.vy == 0.0
 
 
 class VirtualClock:
@@ -158,6 +259,20 @@ def test_alignment_keeps_command_between_fresh_scans(monkeypatch):
     result = controller.align_to_shelf(RobotContext())
     assert result["clearance_m"] <= 0.43
     assert world.max_command <= 0.05 and world.velocity == 0
+
+
+def test_alignment_makes_progress_with_intermittent_far_outliers(monkeypatch):
+    controller, world = setup_virtual_ros(monkeypatch, 0.35)
+    controller.settings["shelf_adjust_timeout_sec"] = 15.0
+    def noisy_face(*_):
+        outlier = world.sequence % 4 == 0
+        return world.sequence, {"clearance_m": world.gap + (0.08 if outlier else 0.0),
+                                "normal_x": 1.0, "normal_y": -0.05 if outlier else 0.12,
+                                "line_distance_m": world.gap + 0.165}
+    monkeypatch.setattr(controller, "_read_shelf_face", noisy_face)
+    result = controller.align_to_shelf(RobotContext())
+    assert abs(result["clearance_m"] - 0.40) <= 0.03
+    assert world.x < 0 and world.max_command <= 0.05 and world.velocity == 0
 
 
 def test_alignment_uses_multiple_samples_at_tolerance_boundary(monkeypatch):
