@@ -53,7 +53,9 @@ def detect_shelf_face(scan: Any, sensor_pose: dict, footprint=FOOTPRINT) -> dict
         residual = math.sqrt(sum(((x - cx) * nx + (y - cy) * ny) ** 2 for x, y in points) / len(points))
         distance = nx * cx + ny * cy
         clearance = distance - max(nx * x + ny * y for x, y in footprint)
-        if length >= 0.12 and residual <= 0.025 and 0.10 <= clearance <= 0.75:
+        # Real shelves can be fragmented by uprights and books at scan height.
+        # Alignment still requires consistent measurements across multiple scans.
+        if length >= 0.08 and residual <= 0.025 and 0.10 <= clearance <= 0.75:
             candidates.append({"clearance_m": clearance, "normal_x": nx, "normal_y": ny,
                                "line_distance_m": distance, "length_m": length})
     if not candidates:

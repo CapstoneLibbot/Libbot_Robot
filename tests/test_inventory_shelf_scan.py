@@ -110,7 +110,7 @@ def test_selects_nearest_endpoint_from_inventory_scope(monkeypatch):
     start, _ = resolve_shelf_endpoints(context, Gateway(1, 0.5))
     assert start["endpoint_id"] == "a"
     shelf["end_endpoint"]["map_id"] = "other"
-    with pytest.raises(ValueError, match="same map"):
+    with pytest.raises(ValueError, match="same active map"):
         resolve_shelf_endpoints(context, Gateway())
 
 
@@ -172,7 +172,7 @@ def test_expanded_workflow_moves_scans_and_evaluates(monkeypatch, distance, coun
     result, context, targets, verified = run_inventory(monkeypatch, distance, [scan] * count)
     assert result["status"] == "ok", result
     steps = [item["step_type"] for item in result["results"]]
-    assert steps == ["MOVE", "SCAN"] + ["MOVE", "SCAN", "EVALUATE"] * (count - 1) + ["PROCESS_DATA", "END"]
+    assert steps == ["MOVE", "SCAN", "EVALUATE"] + ["MOVE", "SCAN", "EVALUATE"] * (count - 1) + ["PROCESS_DATA", "END"]
     assert len(verified) == 1 and len(verified[0]) == 2
     assert targets[-1]["y"] == pytest.approx(distance)
     assert all(target["y"] - previous <= 0.150001 for previous, target in zip([0] + [p["y"] for p in targets], targets))

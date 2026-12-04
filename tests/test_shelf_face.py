@@ -38,3 +38,15 @@ def test_missing_returns_and_two_distinct_parallel_faces_are_rejected():
     a.ranges = [value if i < 48 else (math.inf if i < 73 else b.ranges[i]) for i, value in enumerate(a.ranges)]
     with pytest.raises(ValueError, match="Multiple"):
         detect_shelf_face(a, {"x": -0.1, "y": 0.0, "yaw": 0.0})
+
+
+def test_short_flat_shelf_fragment_is_detected_but_tiny_fragment_is_rejected():
+    scan = shelf_scan(count=1081)
+    # Around 10 cm of the flat face is visible, as measured at the real shelf.
+    scan.ranges = [value if abs(i - 540) <= 68 else math.inf for i, value in enumerate(scan.ranges)]
+    face = detect_shelf_face(scan, {"x": -0.1, "y": 0.0, "yaw": 0.0})
+    assert 0.08 <= face["length_m"] < 0.12
+    assert face["clearance_m"] == pytest.approx(0.4, abs=0.001)
+    scan.ranges = [value if abs(i - 540) <= 20 else math.inf for i, value in enumerate(scan.ranges)]
+    with pytest.raises(ValueError, match="not visible"):
+        detect_shelf_face(scan, {"x": -0.1, "y": 0.0, "yaw": 0.0})
