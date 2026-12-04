@@ -1,5 +1,14 @@
 """Pure parsing helpers for the line-oriented STM32 protocol."""
 
+import math
+
+
+def limited_range_m(distance_mm, is_valid, limit_m=0.5):
+    """Convert a valid reading for a limited costmap; preserve failed readings as NaN."""
+    if not is_valid or distance_mm < 20:
+        return math.nan
+    return min(distance_mm / 1000.0, limit_m)
+
 
 def _parse_ints(line, prefix, count):
     parts = line.split(',')

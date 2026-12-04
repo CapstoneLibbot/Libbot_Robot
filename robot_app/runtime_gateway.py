@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,7 @@ class RobotRuntimeGateway:
     }
 
     BATTERY_TIMEOUT_SEC = 3.0
+    BATTERY_REPORT_INTERVAL_SEC = 60.0
     STM32_ACK_TIMEOUT_SEC = 0.15
     STM32_ERROR_STATUS_PREFIXES = ("UART_TX_ERROR,", "MCU_ERROR,")
     MANUAL_WHEEL_L_PLUS_W_M = 0.30
@@ -104,6 +106,8 @@ class RobotRuntimeGateway:
         self.twist = {"linearX": 0.0, "linearY": 0.0, "angularZ": 0.0}
         self.battery: Optional[float] = None
         self._last_battery_monotonic: Optional[float] = None
+        self._last_battery_report_monotonic: Optional[float] = None
+        self._last_reported_battery_valid = False
         self.localization_state = "UNLOCALIZED"
         self.navigation_mode_state = "STOPPED"
         self.navigation_state = "IDLE"
@@ -137,8 +141,25 @@ class RobotRuntimeGateway:
         self._last_scan_monotonic: Optional[float] = None
         self._last_odom_monotonic: Optional[float] = None
         self._last_scan_ros_stamp_ns: Optional[int] = None
+        self._collision_monitor_action_type = 0
+        self._collision_monitor_polygon_name = ""
+        self._collision_monitor_last_update: Optional[float] = None
+        self._patrol_range_samples: Dict[str, tuple[float, float, float]] = {}
+        self._patrol_lidar_samples: Dict[str, tuple[float, float]] = {}
+        self._patrol_scan: Any = None
+        self._patrol_scan_sequence = 0
+        self._patrol_evaluated_sequence = -1
+        self._patrol_candidate: Optional[Dict[str, float]] = None
+        self._patrol_candidate_frames = 0
+        self._patrol_plan_at: Optional[float] = None
+        self._patrol_tracking_started: Optional[float] = None
+        self._patrol_plan: list[Dict[str, float]] = []
+        self._patrol_target: Optional[Dict[str, float]] = None
+        self._patrol_command = (0.0, 0.0, 0.0)
+        self._patrol_command_at: Optional[float] = None
         self._localization_attempt_start_stamp_ns = 0
         self._localization_attempt_id = 0
+        self._auto_return_pending_attempt_id: Optional[int] = None
         self._active_map_id: Optional[str] = None
         self._navigation_map_id: Optional[str] = None
         self._manual_command_lock = threading.Lock()
@@ -154,6 +175,9 @@ class RobotRuntimeGateway:
         self._manual_active = False
         self._last_manual_command = 0.0
         self._mapping_process: Optional[subprocess.Popen[Any]] = None
+        self._autonomous_mapping_active = False
+        self._autonomous_mapping_state = "STOPPED"
+        self._autonomous_mapping_message: Optional[str] = None
         self._navigation_process: Optional[subprocess.Popen[Any]] = None
         self._navigation_map_path: Optional[str] = None
         self._navigation_zones: list[Dict[str, Any]] = []
@@ -185,13 +209,14 @@ class RobotRuntimeGateway:
             import rclpy
             from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
             from nav2_msgs.action import NavigateToPose
+            from nav2_msgs.msg import CollisionMonitorState
             from nav2_msgs.srv import LoadMap, ManageLifecycleNodes
             from nav_msgs.msg import OccupancyGrid, Odometry, Path
             from rclpy.action import ActionClient
             from rclpy.executors import MultiThreadedExecutor
             from rclpy.parameter import Parameter
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-            from sensor_msgs.msg import LaserScan
+            from sensor_msgs.msg import LaserScan, Range
             from sensor_msgs.msg import BatteryState
             from std_msgs.msg import String
             from std_srvs.srv import Empty
@@ -240,9 +265,27 @@ class RobotRuntimeGateway:
         )
         self._node.create_subscription(Odometry, "/odom", self._on_odom, 20)
         self._node.create_subscription(LaserScan, "/scan", self._on_scan, 10)
+        for direction in ("front", "rear", "left", "right"):
+            self._node.create_subscription(
+                Range, f"/range_limited/{direction}",
+                lambda msg, direction=direction: self._on_patrol_range(direction, msg), 10,
+            )
+        self._node.create_subscription(Twist, "/cmd_vel_nav", self._on_patrol_command, 10)
+        self._node.create_subscription(
+            CollisionMonitorState,
+            "/collision_monitor_state",
+            self._on_collision_monitor_state,
+            10,
+        )
         self._node.create_subscription(Path, "/plan", self._on_plan, 10)
         self._node.create_subscription(BatteryState, "/battery_state", self._on_battery, 10)
         self._node.create_subscription(String, "/libot/patrol_observation", self._on_patrol_observation, 10)
+        self._node.create_subscription(
+            String,
+            "/libot/autonomous_mapping/state",
+            self._on_autonomous_mapping_state,
+            10,
+        )
         self._tf_buffer = Buffer(node=self._node)
         self._tf_listener = TransformListener(self._tf_buffer, self._node)
         self._tf_timer = self._node.create_timer(0.1, self._update_pose_from_tf)
@@ -342,6 +385,15 @@ class RobotRuntimeGateway:
                 self._patrol_capture_observations.append(observation)
             self._patrol_observation_condition.notify_all()
 
+    def _on_autonomous_mapping_state(self, message: Any) -> None:
+        try:
+            state = json.loads(message.data)
+        except (TypeError, json.JSONDecodeError):
+            state = {"state": "UNKNOWN", "message": str(getattr(message, "data", ""))}
+        with self._lock:
+            self._autonomous_mapping_state = str(state.get("state", "UNKNOWN")).upper()
+            self._autonomous_mapping_message = str(state.get("message", "")) or None
+
     def handle_request(self, payload: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(payload, dict):
             return None
@@ -410,9 +462,23 @@ class RobotRuntimeGateway:
             # that worker from starting Nav2 while SLAM is active.
             self._navigation_bootstrap_complete = True
             return self._start_mapping()
+        if command == "start_autonomous_mapping":
+            self._navigation_bootstrap_complete = True
+            return self._start_autonomous_mapping()
+        if command == "stop_autonomous_mapping":
+            self._terminate_process(self._mapping_process)
+            self._mapping_process = None
+            self._autonomous_mapping_active = False
+            self._autonomous_mapping_state = "STOPPED"
+            self._autonomous_mapping_message = "Autonomous mapping stopped."
+            self._publish_stop()
+            return {"status": "accepted"}
         if command == "stop_mapping":
             self._terminate_process(self._mapping_process)
             self._mapping_process = None
+            self._autonomous_mapping_active = False
+            self._autonomous_mapping_state = "STOPPED"
+            self._autonomous_mapping_message = "Mapping stopped."
             self._publish_stop()
             return {"status": "accepted"}
         if command == "save_map":
@@ -431,6 +497,7 @@ class RobotRuntimeGateway:
             self._publish_stop()
             with self._lock:
                 self._localization_attempt_id += 1
+                self._auto_return_pending_attempt_id = None
                 self._amcl_samples.clear()
                 self.localization_state = "UNLOCALIZED"
                 self.navigation_mode_state = "STOPPED"
@@ -617,6 +684,8 @@ class RobotRuntimeGateway:
         if self._navigation_process is not None and self._navigation_process.poll() is None:
             return self._failure("Stop Nav2 before starting SLAM mapping.")
         if self._mapping_process is not None and self._mapping_process.poll() is None:
+            if self._autonomous_mapping_active:
+                return self._failure("Stop autonomous mapping before switching to manual SLAM.")
             return {"status": "accepted", "message": "SLAM mapping is already running."}
         try:
             with self._lock:
@@ -642,6 +711,46 @@ class RobotRuntimeGateway:
             return {"status": "accepted"}
         except OSError as exc:
             return self._failure(f"Could not start SLAM mapping: {exc}")
+
+    def _start_autonomous_mapping(self) -> Dict[str, Any]:
+        if self._node is None:
+            return self._failure(self.error or "ROS is unavailable.")
+        if self._navigation_process is not None and self._navigation_process.poll() is None:
+            return self._failure("Stop Nav2 before starting autonomous mapping.")
+        if self._mapping_process is not None and self._mapping_process.poll() is None:
+            return self._failure("Stop the current SLAM session before starting autonomous mapping.")
+        try:
+            with self._lock:
+                self._map = None
+                self.localization_state = "UNLOCALIZED"
+                self._pose_map_path = None
+                self.error = None
+                self._autonomous_mapping_state = "STARTING"
+                self._autonomous_mapping_message = "Starting SLAM and Nav2 frontier exploration."
+            self._mapping_process = subprocess.Popen(
+                [
+                    "ros2", "launch", "libot_bringup", "autonomous_mapping.launch.py",
+                    "use_hardware:=false",
+                    f"use_sim_time:={'true' if self.use_sim_time else 'false'}",
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(0.25)
+            if self._mapping_process.poll() is not None:
+                self._mapping_process = None
+                self._autonomous_mapping_state = "ERROR"
+                self._autonomous_mapping_message = "Could not start autonomous mapping."
+                return self._failure("Could not start the autonomous mapping launch.")
+            self._autonomous_mapping_active = True
+            with self._lock:
+                self._resume_navigation_after_manual_stop = False
+            return {"status": "accepted"}
+        except OSError as exc:
+            self._autonomous_mapping_active = False
+            self._autonomous_mapping_state = "ERROR"
+            self._autonomous_mapping_message = str(exc)
+            return self._failure(f"Could not start autonomous mapping: {exc}")
 
     def _auto_navigation_loop(self) -> None:
         with self._lock:
@@ -713,6 +822,74 @@ class RobotRuntimeGateway:
         with request.urlopen(req, timeout=10.0) as response:
             body = response.read().decode("utf-8").strip()
             return json.loads(body) if body else None
+
+    def get_wait_endpoint(self) -> Dict[str, Any]:
+        """Resolve the active map's explicit WAIT endpoint or its unique PARK endpoint."""
+        return self._resolve_wait_endpoint(park_only=False)
+
+    def get_park_endpoint(self) -> Dict[str, Any]:
+        """Resolve the active map's unique endpoint whose type is PARK."""
+        return self._resolve_wait_endpoint(park_only=True)
+
+    def _resolve_wait_endpoint(self, park_only: bool) -> Dict[str, Any]:
+        with self._lock:
+            map_id = self._active_map_id
+        if not map_id:
+            raise ValueError("The active map is unavailable; cannot resolve a PARK point.")
+
+        endpoints = self._get_backend_json(
+            f"{self.backend_url}/api/maps/{map_id}/endpoints"
+        )
+        if not isinstance(endpoints, list):
+            raise ValueError("The active map endpoint response is invalid.")
+
+        active: list[Dict[str, Any]] = []
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                continue
+            endpoint_map_id = endpoint.get("mapId", endpoint.get("map_id"))
+            if (str(endpoint_map_id or "").casefold() != str(map_id).casefold()
+                    or endpoint.get("isActive", endpoint.get("is_active")) is not True):
+                continue
+            active.append(endpoint)
+
+        def normalized_name(endpoint: Dict[str, Any]) -> str:
+            return " ".join(str(endpoint.get("name", "")).casefold().replace("_", " ")
+                            .replace("-", " ").split())
+
+        park_endpoints = [endpoint for endpoint in active
+                          if (str(endpoint.get("endpointType", endpoint.get("endpoint_type", "")))
+                              .strip().upper() == "PARK"
+                              or normalized_name(endpoint) == "park")]
+        if park_only:
+            candidates = park_endpoints
+        else:
+            named_wait = [endpoint for endpoint in active
+                          if normalized_name(endpoint) in {"wait", "wait point", "waiting point"}]
+            if len(named_wait) > 1:
+                raise ValueError("The active map has multiple active endpoints named as a wait point.")
+            candidates = named_wait or park_endpoints
+        if len(candidates) != 1:
+            if not candidates:
+                raise ValueError("The active map has no active PARK endpoint." if park_only else
+                                 "The active map has no active WAIT-named or PARK endpoint.")
+            raise ValueError("The active map has multiple active PARK endpoints; keep only one.")
+
+        endpoint = candidates[0]
+        try:
+            target = {
+                "x": float(endpoint.get("positionX", endpoint.get("position_x"))),
+                "y": float(endpoint.get("positionY", endpoint.get("position_y"))),
+                "theta": float(endpoint.get("theta", 0.0)),
+                "endpoint_id": str(endpoint.get("id", "")),
+            }
+        except (TypeError, ValueError) as exc:
+            raise ValueError("The active map PARK endpoint has invalid coordinates.") from exc
+        if not all(math.isfinite(target[key]) for key in ("x", "y", "theta")) or not target["endpoint_id"]:
+            raise ValueError("The active map PARK endpoint has invalid coordinates or ID.")
+        target["name"] = str(endpoint.get("name") or ("PARK" if park_only else "Wait point"))
+        target["map_id"] = str(map_id)
+        return target
 
     @staticmethod
     def _grid_from_saved_map(saved: Any) -> Dict[str, Any]:
@@ -835,14 +1012,37 @@ class RobotRuntimeGateway:
     ) -> Dict[str, Any]:
         if self._mapping_process is not None and self._mapping_process.poll() is None:
             return self._failure("Stop SLAM mapping before starting Nav2.")
-        path = Path(map_path).resolve()
-        if (
-            not path.is_absolute()
-            or path.suffix.lower() != ".yaml"
-            or self.maps_dir not in path.parents
-            or not path.is_file()
-        ):
+        requested_path = Path(map_path)
+        if not requested_path.is_absolute() or requested_path.suffix.lower() != ".yaml":
             return self._failure("The selected map YAML is not available on the robot.")
+        path = requested_path.resolve()
+        if self.maps_dir not in path.parents:
+            return self._failure("The selected map YAML is not available on the robot.")
+        if not path.is_file():
+            if not map_id:
+                return self._failure(f"The selected map YAML is missing on the robot: {path}.")
+            try:
+                saved_map_id = str(uuid.UUID(map_id))
+                saved_map = self._get_backend_json(
+                    f"{self.backend_url}/api/maps/{saved_map_id}"
+                )
+                grid = self._grid_from_saved_map(saved_map)
+                restored_path, _ = self._write_grid_files(grid, path.with_suffix(""))
+                if restored_path.resolve() != path or not path.is_file():
+                    raise OSError("restored map files do not match the requested YAML path")
+                print(f"Restored missing navigation map from backend: {path}", flush=True)
+            except (
+                HTTPError,
+                URLError,
+                OSError,
+                ValueError,
+                TypeError,
+                json.JSONDecodeError,
+            ) as exc:
+                return self._failure(
+                    f"The selected map YAML is missing on the robot ({path}); "
+                    f"restoring it from the backend failed: {exc}"
+                )
         if self._navigation_process is not None and self._navigation_process.poll() is None:
             with self._lock:
                 previous_start_failed = self.navigation_mode_state == "ERROR"
@@ -872,6 +1072,7 @@ class RobotRuntimeGateway:
                 )
             with self._lock:
                 self._localization_attempt_id += 1
+                self._auto_return_pending_attempt_id = None
                 self._amcl_samples.clear()
                 self.localization_state = "UNLOCALIZED"
                 self.navigation_mode_state = "FETCHING_MAP"
@@ -1164,6 +1365,7 @@ class RobotRuntimeGateway:
             self.navigation_state = "CANCELED" if had_active_goal else "IDLE"
             self._localization_attempt_id += 1
             attempt_id = self._localization_attempt_id
+            self._auto_return_pending_attempt_id = attempt_id
             self._amcl_samples.clear()
             self._last_scan_monotonic = None
             self._last_scan_ros_stamp_ns = None
@@ -1364,6 +1566,54 @@ class RobotRuntimeGateway:
                 self.error = None
                 self._pose_map_path = self._navigation_map_path
 
+        self._return_to_wait_point_after_localization(attempt_id)
+
+    def _return_to_wait_point_after_localization(self, attempt_id: int) -> None:
+        with self._lock:
+            if (
+                attempt_id != self._localization_attempt_id
+                or self.localization_state != "LOCALIZED"
+                or self.navigation_mode_state != "READY"
+            ):
+                return
+
+        try:
+            target = self.get_wait_endpoint()
+        except Exception as exc:
+            self._record_wait_point_return_failure(attempt_id, str(exc))
+            return
+
+        result = self._start_navigation({
+            "command_id": uuid.uuid4().hex,
+            "target": {key: target[key] for key in ("x", "y", "theta")},
+            "speed_mode": "NORMAL",
+            "obstacle_policy": "WAIT_RESUME",
+            "timeout_sec": 180,
+            "_localization_attempt_id": attempt_id,
+        })
+        if result.get("status") != "accepted":
+            self._record_wait_point_return_failure(
+                attempt_id,
+                str(result.get("message") or "Nav2 rejected the wait-point goal."),
+            )
+            return
+
+        print(
+            f"Localized successfully; returning to {target.get('name', 'the wait point')}.",
+            flush=True,
+        )
+
+    def _record_wait_point_return_failure(self, attempt_id: int, message: str) -> None:
+        with self._lock:
+            if attempt_id != self._localization_attempt_id:
+                return
+            if self._auto_return_pending_attempt_id == attempt_id:
+                self._auto_return_pending_attempt_id = None
+            if self.navigation_state not in {"SENDING", "NAVIGATING", "CANCELING"}:
+                self.navigation_state = "FAILED"
+            self.error = f"WAIT_POINT_RETURN_FAILED: {message}"
+        print(f"Could not return to the wait point: {message}", flush=True)
+
     def _call_navigation_lifecycle(self, command: str, timeout_sec: float) -> bool:
         client = self._navigation_lifecycle_client
         if client is None:
@@ -1486,6 +1736,7 @@ class RobotRuntimeGateway:
         with self._lock:
             if attempt_id != self._localization_attempt_id:
                 return
+            self._auto_return_pending_attempt_id = None
             self.localization_state = "UNLOCALIZED"
             self.navigation_mode_state = "ERROR"
             self.error = error_code
@@ -2004,6 +2255,17 @@ class RobotRuntimeGateway:
         except (TypeError, ValueError, OverflowError):
             timeout_sec = 180.0
         with self._lock:
+            expected_localization_attempt = payload.get("_localization_attempt_id")
+            if (
+                expected_localization_attempt is not None
+                and expected_localization_attempt != self._localization_attempt_id
+            ):
+                return self._failure("The localization attempt was superseded before returning to the wait point.")
+            if (
+                self._auto_return_pending_attempt_id == self._localization_attempt_id
+                and expected_localization_attempt != self._localization_attempt_id
+            ):
+                return self._failure("The robot is preparing its automatic return to the wait point.")
             if self.navigation_state in {"SENDING", "NAVIGATING", "CANCELING"}:
                 return self._failure("A navigation goal is already active.")
             if self.navigation_mode_state != "READY" or self.localization_state != "LOCALIZED":
@@ -2013,6 +2275,8 @@ class RobotRuntimeGateway:
             generation = self._goal_timeout_generation
             self.active_goal_id = command_id
             self._active_goal_request = dict(payload)
+            if expected_localization_attempt == self._auto_return_pending_attempt_id:
+                self._auto_return_pending_attempt_id = None
             self.navigation_state = "SENDING"
             self.error = None
             self._goal_timeout_sec = timeout_sec
@@ -2310,7 +2574,23 @@ class RobotRuntimeGateway:
                 self._localization_condition.notify_all()
 
     def _on_scan(self, message: Any) -> None:
+        sectors: Dict[str, list[float]] = {name: [] for name in ("front", "left", "rear", "right")}
+        centers = {"front": 0.0, "left": math.pi / 2, "rear": math.pi, "right": -math.pi / 2}
+        for index, value in enumerate(getattr(message, "ranges", ())):
+            value = float(value)
+            if math.isinf(value) and value > 0:
+                value = float(message.range_max)
+            if not math.isfinite(value) or value < float(message.range_min) or value > float(message.range_max):
+                continue
+            angle = float(message.angle_min) + index * float(message.angle_increment)
+            for name, center in centers.items():
+                if abs(math.atan2(math.sin(angle - center), math.cos(angle - center))) <= math.pi / 6:
+                    sectors[name].append(value)
+        now = time.monotonic()
         with self._lock:
+            self._patrol_lidar_samples = {name: (min(values), now) for name, values in sectors.items() if values}
+            self._patrol_scan = message
+            self._patrol_scan_sequence += 1
             self._last_scan_monotonic = time.monotonic()
             stamp = getattr(getattr(message, "header", None), "stamp", None)
             self._last_scan_ros_stamp_ns = (
@@ -2319,6 +2599,123 @@ class RobotRuntimeGateway:
                 if stamp is not None else None
             )
             self._localization_condition.notify_all()
+
+    def _on_patrol_range(self, direction: str, message: Any) -> None:
+        with self._lock:
+            self._patrol_range_samples[direction] = (
+                float(message.range), float(message.min_range), time.monotonic(),
+            )
+
+    def _on_patrol_command(self, message: Any) -> None:
+        command = (float(message.linear.x), float(message.linear.y), float(message.angular.z))
+        if all(math.isfinite(value) for value in command) and any(abs(v) > 0.02 for v in command):
+            with self._lock:
+                self._patrol_command = command
+                self._patrol_command_at = time.monotonic()
+
+    def start_patrol_obstacle_tracking(self, target: dict) -> None:
+        with self._lock:
+            self._patrol_tracking_started = time.monotonic()
+            self._patrol_target = {"x": float(target["x"]), "y": float(target["y"])}
+            self._patrol_candidate = None
+            self._patrol_candidate_frames = 0
+            self._patrol_evaluated_sequence = -1
+
+    def _patrol_scan_transforms(self, scan: Any) -> tuple[dict, dict]:
+        from rclpy.time import Time
+        stamp = Time.from_msg(scan.header.stamp)
+        if not scan.header.frame_id or stamp.nanoseconds == 0 or self._tf_buffer is None:
+            raise ValueError("LiDAR timestamp or transform is unavailable")
+        now_ns = self._node.get_clock().now().nanoseconds if self._node is not None else 0
+        if not now_ns or not -100_000_000 <= now_ns - stamp.nanoseconds <= 1_000_000_000:
+            raise ValueError("LiDAR timestamp is stale")
+        def pose(frame: str) -> dict:
+            transform = self._tf_buffer.lookup_transform("map", frame, stamp).transform
+            q = transform.rotation
+            return {"x": float(transform.translation.x), "y": float(transform.translation.y),
+                    "yaw": math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))}
+        return pose(scan.header.frame_id), pose("base_footprint")
+
+    def get_patrol_obstacle_state(self, directions: Optional[tuple[str, ...]] = None) -> Dict[str, Any]:
+        """Detect reportable LiDAR obstacles; hardware safety is independent."""
+        now = time.monotonic()
+        with self._lock:
+            scan, sequence, grid = self._patrol_scan, self._patrol_scan_sequence, self._map
+            scan_at, plan_at, tracking = self._last_scan_monotonic, self._patrol_plan_at, self._patrol_tracking_started
+            route, target = list(self._patrol_plan), self._patrol_target
+            localized = self.localization_state == "LOCALIZED" and self._active_map_id == self._navigation_map_id and self._active_map_id is not None
+            stopped = (
+                self._last_odom_monotonic is not None
+                and now - self._last_odom_monotonic <= 1.0
+                and abs(self.twist["linearX"]) < 0.02
+                and abs(self.twist["linearY"]) < 0.02
+                and abs(self.twist["angularZ"]) < 0.05
+            )
+            fresh = scan is not None and scan_at is not None and now - scan_at <= 1.0
+        reason = None
+        if not fresh:
+            reason = "LiDAR data unavailable or stale"
+        elif not scan.ranges or sum(1 for value in scan.ranges if
+                                    (math.isinf(value) and value > 0) or
+                                    (math.isfinite(value) and scan.range_min <= value <= scan.range_max)) < len(scan.ranges) * 0.2:
+            reason = "LiDAR scan has insufficient valid readings"
+        elif not localized or grid is None:
+            reason = "Static map or localization unavailable"
+        elif (tracking is None or plan_at is None or plan_at < tracking or now - plan_at > 3.0 or len(route) < 2
+              or target is None or math.hypot(route[-1]["x"] - target["x"], route[-1]["y"] - target["y"]) > 0.35):
+            reason = "Current navigation route unavailable or stale"
+        candidate = None
+        robot_pose = None
+        if reason is None:
+            try:
+                from hardware.patrol_lidar import find_new_obstacle
+                sensor_pose, robot_pose = self._patrol_scan_transforms(scan)
+                margin = float(os.getenv("LIBOT_PATROL_STATIC_MARGIN_M", "0.15"))
+                if not math.isfinite(margin) or not 0 <= margin <= 1:
+                    raise ValueError("Invalid static map margin")
+                candidate = find_new_obstacle(scan, grid, route, sensor_pose, robot_pose, margin_m=margin)
+            except Exception as exc:
+                reason = f"LiDAR/map comparison unavailable ({type(exc).__name__})"
+        with self._lock:
+            if reason is not None:
+                self._patrol_candidate = None
+                self._patrol_candidate_frames = 0
+                self._patrol_evaluated_sequence = sequence
+            elif sequence != self._patrol_evaluated_sequence:
+                self._patrol_evaluated_sequence = sequence
+                if candidate is None:
+                    self._patrol_candidate_frames = 0
+                elif self._patrol_candidate is not None and math.hypot(candidate["x"] - self._patrol_candidate["x"], candidate["y"] - self._patrol_candidate["y"]) <= 0.25:
+                    self._patrol_candidate_frames += 1
+                else:
+                    self._patrol_candidate_frames = 1
+                self._patrol_candidate = candidate
+            confirmed = reason is None and self._patrol_candidate_frames >= 3
+            point = dict(self._patrol_candidate) if confirmed and self._patrol_candidate else None
+        return {"active": bool(point), "fresh": fresh, "ready": reason is None, "reason": reason,
+                "confirmed": bool(point), "point": point, "stopped": stopped,
+                "sources": ["LiDAR"] if point else [], "pose": robot_pose}
+
+    def get_collision_monitor_state(self) -> Dict[str, Any]:
+        """Return a fresh Nav2 collision state; STOP and APPROACH mean an obstruction is active."""
+        with self._lock:
+            updated = self._collision_monitor_last_update
+            age = None if updated is None else max(0.0, time.monotonic() - updated)
+            action_type = self._collision_monitor_action_type
+            fresh = age is not None and age <= 1.0
+            return {
+                "active": fresh and action_type in (1, 3),
+                "action_type": action_type,
+                "polygon_name": self._collision_monitor_polygon_name,
+                "age_seconds": age,
+                "fresh": fresh,
+            }
+
+    def _on_collision_monitor_state(self, message: Any) -> None:
+        with self._lock:
+            self._collision_monitor_action_type = int(getattr(message, "action_type", 0))
+            self._collision_monitor_polygon_name = str(getattr(message, "polygon_name", ""))
+            self._collision_monitor_last_update = time.monotonic()
 
     def _update_pose_from_tf(self) -> None:
         pose = self._lookup_map_pose()
@@ -2422,6 +2819,10 @@ class RobotRuntimeGateway:
         points = [{"x": float(p.pose.position.x), "y": float(p.pose.position.y)} for p in message.poses]
         with self._lock:
             self.planned_path = points[:500]
+            valid = (getattr(getattr(message, "header", None), "frame_id", "") == "map"
+                     and 2 <= len(points) <= 10000 and all(math.isfinite(p["x"]) and math.isfinite(p["y"]) for p in points))
+            self._patrol_plan = points if valid else []
+            self._patrol_plan_at = time.monotonic() if valid else None
 
     def _on_battery(self, message: Any) -> None:
         percentage = float(message.percentage)
@@ -2481,12 +2882,25 @@ class RobotRuntimeGateway:
 
     def _post_telemetry(self) -> None:
         with self._lock:
+            now = time.monotonic()
+            battery = self._battery_for_telemetry(now)
+            report_battery = (
+                self._last_battery_report_monotonic is None
+                or now - self._last_battery_report_monotonic >= self.BATTERY_REPORT_INTERVAL_SEC
+                or (battery is None and self._last_reported_battery_valid)
+                or (battery is not None and not self._last_reported_battery_valid)
+            )
             mapping_active = self._mapping_process is not None and self._mapping_process.poll() is None
+            if not mapping_active and self._autonomous_mapping_active:
+                self._autonomous_mapping_active = False
+                if self._autonomous_mapping_state not in {"COVERAGE_COMPLETE", "STOPPED"}:
+                    self._autonomous_mapping_state = "ERROR"
+                    self._autonomous_mapping_message = "Autonomous mapping stopped unexpectedly."
             navigation_active = (
                 self._navigation_process is not None
                 and self._navigation_process.poll() is None
                 and self._navigation_map_path is not None
-            )
+            ) or (mapping_active and self._autonomous_mapping_active)
             if self.use_sim_time and self._action_client is not None:
                 self.navigation_ready_state = self._action_client.server_is_ready()
                 self.navigation_mode_state = "READY" if self.navigation_ready_state else "FETCHING_MAP"
@@ -2499,7 +2913,7 @@ class RobotRuntimeGateway:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "pose": dict(self.pose),
                 "twist": dict(self.twist),
-                "battery": self._battery_for_telemetry(),
+                "batteryUpdated": report_battery,
                 "localizationState": self.localization_state,
                 "navigationState": self.navigation_state,
                 "activeGoalId": self.active_goal_id,
@@ -2507,6 +2921,8 @@ class RobotRuntimeGateway:
                 "error": self.error,
                 "mappingActive": mapping_active,
                 "navigationActive": navigation_active,
+                "autonomousMappingState": self._autonomous_mapping_state,
+                "autonomousMappingMessage": self._autonomous_mapping_message,
                 "navigationReady": bool(
                     self.navigation_mode_state == "READY"
                     and self._action_client is not None
@@ -2515,6 +2931,8 @@ class RobotRuntimeGateway:
                 "navigationModeState": self.navigation_mode_state,
                 "activeMapId": self._active_map_id,
             }
+            if report_battery:
+                payload["battery"] = battery
         body = json.dumps(payload).encode("utf-8")
         req = request.Request(
             f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/telemetry",
@@ -2524,6 +2942,9 @@ class RobotRuntimeGateway:
         )
         with request.urlopen(req, timeout=2.0):
             pass
+        if report_battery:
+            self._last_battery_report_monotonic = now
+            self._last_reported_battery_valid = battery is not None
 
     def _publish_stop(self) -> None:
         if self._stop_pub is None:

@@ -1,6 +1,16 @@
+import math
 import pytest
 
-from libbot_stm32.protocol import parse_imu_line, parse_range_line
+from libbot_stm32.protocol import limited_range_m, parse_imu_line, parse_range_line
+
+
+def test_limited_range_preserves_valid_obstacles_and_invalid_readings():
+    assert limited_range_m(250, True) == 0.25
+    assert limited_range_m(500, True) == 0.5
+    assert limited_range_m(1200, True) == 0.5
+    assert math.isnan(limited_range_m(-1, False))
+    assert math.isnan(limited_range_m(250, False))
+    assert math.isnan(limited_range_m(0, True))
 
 
 def test_parse_imu_packet():

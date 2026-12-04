@@ -1,0 +1,5 @@
+<library path="expiring_range_layer">
+  <class type="libot_range_layer::ExpiringRangeLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Range layer which expires occupied cells without recent confirming measurements.</description>
+  </class>
+</library>

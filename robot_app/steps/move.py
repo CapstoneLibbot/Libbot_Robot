@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import os
+import threading
 import time
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -30,6 +32,8 @@ class MoveStep(BaseStep):
         self.timeout_sec = self._extract_optional_int(self.config.get("timeout_sec"))
         self.path_id = self.config.get("path_id")
         self.navigation = NavigationController()
+        self._cancel_requested = threading.Event()
+        self._patrol_obstacle_monitor = None
         self.zone_action_checker = self.config.get("_zone_action_checker")
         self.runtime_gateway = self.config.get("_runtime_gateway")
         self.shelf_motion = None
@@ -38,6 +42,9 @@ class MoveStep(BaseStep):
             self.shelf_motion = ShelfMotionController(self.runtime_gateway, self.config.get("_inventory_scan_settings"))
 
     def stop(self) -> None:
+        self._cancel_requested.set()
+        if self._patrol_obstacle_monitor is not None:
+            self._patrol_obstacle_monitor.abort()
         self.navigation.stop()
         if self.shelf_motion is not None:
             self.shelf_motion.stop()
@@ -317,39 +324,97 @@ class MoveStep(BaseStep):
             "current_pose": current_pose,
         }
         capture_started = False
-        patrol_reporter = None
-        patrol_detector_error = None
-        detector_config = self.config.get("_patrol_detector")
-        if self.scan_while_moving and isinstance(detector_config, dict) \
+        patrol_obstacle_monitor = None
+        patrol_obstacle_monitor_factory = None
+        patrol_obstacle_start_error = None
+        patrol_obstacle_reporting_error = None
+        incident_latch = {}
+        patrol_deadline = started_at + float(self.timeout_sec or 60.0)
+        camera_config = self.config.get("_patrol_camera")
+        if (self.scan_while_moving or self.speed_mode == "PATROL") \
                 and str(context.get("runtime_id", "real")).lower() == "real" \
-                and resolved_goal.get("path_id"):
+                and self.runtime_gateway is not None \
+                and callable(getattr(self.runtime_gateway, "get_patrol_obstacle_state", None)):
             try:
-                from hardware.patrol_detection import PatrolDetectionReporter
-                patrol_reporter = PatrolDetectionReporter(
-                    scanner_device=str(detector_config.get("device") or ""),
-                    backend_base_url=str(context.get("backend_base_url") or ""),
-                    mission_id=str(context.get("mission_id") or context.get("task_id") or ""),
+                from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
+                begin_tracking = getattr(self.runtime_gateway, "start_patrol_obstacle_tracking", None)
+                if callable(begin_tracking):
+                    begin_tracking(requested_target)
+                camera_config = camera_config if isinstance(camera_config, dict) else {}
+                patrol_obstacle_monitor_factory = lambda: PatrolObstacleMonitor(
+                    scanner_device=str(camera_config.get("device") or ""),
+                    backend_base_url=str(
+                        os.getenv("LIBOT_BACKEND_URL")
+                        or self.config.get("backend_base_url")
+                        or context.get("backend_base_url")
+                        or ""
+                    ).strip().rstrip("/"),
+                    job_id=str(context.get("job_id") or context.get("task_id") or ""),
+                    runtime_id=str(context.get("runtime_id") or "real"),
                     execution_id=str(context.get("execution_id") or ""),
-                    path_id=str(resolved_goal.get("path_id")),
+                    path_id=str(resolved_goal.get("path_id") or ""),
                     waypoint=requested_target,
-                    threshold=float(detector_config.get("threshold", 0.70)),
+                    runtime_gateway=self.runtime_gateway,
+                    on_blocked=self.navigation.stop,
+                    incident_latch=incident_latch,
+                    deadline=patrol_deadline,
                 )
-                if not patrol_reporter.start():
-                    patrol_detector_error = patrol_reporter.last_error
+                patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
+                self._patrol_obstacle_monitor = patrol_obstacle_monitor
+                patrol_obstacle_monitor.start()
             except Exception as exc:
-                patrol_detector_error = f"Could not start patrol leaning-book detection: {exc}"
+                patrol_obstacle_start_error = f"Could not start patrol obstacle reporting ({type(exc).__name__})."
         if self.scan_while_moving and self.runtime_gateway is not None:
             begin_capture = getattr(self.runtime_gateway, "begin_patrol_capture", None)
             if callable(begin_capture):
                 begin_capture()
                 capture_started = True
         try:
-            nav_result = self.navigation.navigate(goal)
+            patrol_retries = 0
+            while True:
+                if patrol_obstacle_monitor_factory is not None:
+                    remaining = patrol_deadline - time.monotonic()
+                    if remaining <= 0:
+                        nav_result = {"move_status": "FAILED", "nav2_result_code": "TIMEOUT", "message": "Patrol MOVE deadline exceeded."}
+                        break
+                    goal["timeout_sec"] = remaining
+                    goal["deadline_monotonic"] = patrol_deadline
+                nav_result = self.navigation.navigate(goal)
+                if patrol_obstacle_monitor is None:
+                    break
+                patrol_obstacle_monitor.stop()
+                if patrol_obstacle_monitor.last_error:
+                    patrol_obstacle_reporting_error = patrol_obstacle_monitor.last_error
+                retry_navigation = (
+                    patrol_obstacle_monitor.interrupted_event.is_set()
+                    and not self._cancel_requested.is_set()
+                    and nav_result.get("move_status") != "COMPLETED"
+                    and patrol_obstacle_monitor_factory is not None
+                )
+                if not retry_navigation:
+                    break
+                patrol_retries += 1
+                if patrol_retries > 3 or time.monotonic() >= patrol_deadline:
+                    nav_result = {"move_status": "FAILED", "nav2_result_code": "PATROL_REPLAN_LIMIT",
+                                  "message": "Patrol could not safely reach the endpoint after replanning."}
+                    break
+                try:
+                    patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
+                    self._patrol_obstacle_monitor = patrol_obstacle_monitor
+                    patrol_obstacle_monitor.start()
+                except Exception as exc:
+                    patrol_obstacle_reporting_error = (
+                        f"Could not resume patrol obstacle reporting ({type(exc).__name__})."
+                    )
+                    patrol_obstacle_monitor = None
+                    break
         finally:
             capture = {"observations": [], "actual_distance_m": 0.0}
-            if patrol_reporter is not None:
-                patrol_reporter.stop()
-                patrol_detector_error = patrol_reporter.last_error or patrol_detector_error
+            if patrol_obstacle_monitor is not None:
+                patrol_obstacle_monitor.stop()
+                if patrol_obstacle_monitor.last_error:
+                    patrol_obstacle_reporting_error = patrol_obstacle_monitor.last_error
+            self._patrol_obstacle_monitor = None
             if capture_started:
                 finish_capture = getattr(self.runtime_gateway, "finish_patrol_capture", None)
                 if callable(finish_capture):
@@ -395,7 +460,7 @@ class MoveStep(BaseStep):
             context.set("current_pose", final_pose)
 
         result = {
-            "status": "ok" if move_status == "COMPLETED" else "error",
+            "status": "ok" if move_status == "COMPLETED" or self.config.get("continue_on_failure") else "error",
             "type": "MOVE",
             "move_status": move_status,
             "target": requested_target,
@@ -412,8 +477,9 @@ class MoveStep(BaseStep):
             "observations": capture.get("observations", []),
             "actual_distance_m": float(capture.get("actual_distance_m", 0.0) or 0.0),
         }
-        if patrol_detector_error:
-            result["patrol_detection_error"] = patrol_detector_error
+        obstacle_reporting_error = patrol_obstacle_start_error or patrol_obstacle_reporting_error
+        if obstacle_reporting_error:
+            result["patrol_obstacle_reporting_error"] = obstacle_reporting_error
         if message:
             result["message"] = message
         return result

@@ -27,12 +27,15 @@ if [[ "${service_user}" == "root" ]]; then
 fi
 
 apt-get update
-apt-get install -y python3-picamera2 python3-pil python3-venv libzbar0 openssl
+apt-get install -y imx500-all imx500-models imx500-tools python3-picamera2 python3-pil python3-venv libzbar0 openssl
 
 install -d -m 0755 /etc/libot /usr/local/lib/libot
 python_venv="/usr/local/lib/libot/imx500-venv"
 python3 -m venv --system-site-packages "${python_venv}"
 "${python_venv}/bin/python" -m pip install --disable-pip-version-check --no-deps "pyzbar==0.1.9"
+"${python_venv}/bin/python" -m pip install --disable-pip-version-check \
+  "inference-sdk>=1.8.6,<2" \
+  "pycocotools>=2.0.7"
 
 environment_file="/etc/libot/imx500-camera.env"
 if [[ ! -f "${environment_file}" ]]; then

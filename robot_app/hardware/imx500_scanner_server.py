@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
+import math
 import os
 import threading
 import time
+import uuid
+from collections import deque
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 from typing import Any
@@ -27,7 +32,16 @@ def _imx500_cameras() -> list[tuple[int, dict[str, Any]]]:
 class CameraFrames:
     """Owns the camera once and shares its frames with streaming and barcode scans."""
 
-    def __init__(self, width: int = 1280, height: int = 720, jpeg_quality: int = 75, fps: float = 10.0):
+    def __init__(
+        self,
+        width: int = 1280,
+        height: int = 720,
+        jpeg_quality: int = 75,
+        fps: float = 10.0,
+        patrol_threshold: float = 0.70,
+        patrol_consecutive_frames: int = 3,
+        patrol_rearm_clear_sec: float = 2.0,
+    ):
         self.width = width
         self.height = height
         self.jpeg_quality = jpeg_quality
@@ -38,7 +52,24 @@ class CameraFrames:
         self._frame: Any = None
         self._jpeg: bytes | None = None
         self._sequence = 0
+        self._obstacle_detections: list[dict[str, Any]] = []
+        self._obstacle_model_error: str | None = None
         self._error: str | None = None
+        self.patrol_threshold = min(max(float(patrol_threshold), 0.0), 1.0)
+        self.obstacle_threshold = min(max(float(os.getenv("LIBOT_IMX500_OBSTACLE_THRESHOLD", "0.55")), 0.0), 1.0)
+        self.patrol_consecutive_frames = max(int(patrol_consecutive_frames), 1)
+        self.patrol_rearm_clear_sec = max(float(patrol_rearm_clear_sec), 0.1)
+        self._patrol_request_lock = threading.Lock()
+        self._patrol_thread: threading.Thread | None = None
+        self._patrol_generation = 0
+        self._patrol_request_started: float | None = None
+        self._patrol_model_error: str | None = None
+        self._patrol_active = False
+        self._patrol_events: deque[dict[str, Any]] = deque(maxlen=20)
+        self._positive_frame_count = 0
+        self._armed = True
+        self._clear_since: float | None = None
+        self._last_inference: dict[str, Any] | None = None
 
     def start(self) -> None:
         with self._condition:
@@ -75,6 +106,100 @@ class CameraFrames:
             }
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
+
+    def patrol_status(self) -> dict[str, Any]:
+        if not os.getenv("ROBOFLOW_API_KEY"):
+            return {"status": "error", "detector": "unavailable", "message": "ROBOFLOW_API_KEY is not configured."}
+        try:
+            from inference_sdk import InferenceHTTPClient, InferenceConfiguration  # noqa: F401
+            from pycocotools import mask  # noqa: F401
+            self.wait_for_frame(timeout=12.0)
+        except Exception as exc:
+            return {"status": "error", "detector": "unavailable", "message": str(exc)}
+        with self._condition:
+            if self._patrol_model_error:
+                return {"status": "error", "detector": "unavailable", "message": self._patrol_model_error}
+            return {"status": "ready", "detector": "roboflow_workflow", "threshold": self.patrol_threshold}
+
+    def begin_patrol(self, threshold: float | None = None) -> dict[str, Any]:
+        status = self.patrol_status()
+        if status.get("status") != "ready":
+            return status
+        if threshold is not None:
+            try:
+                requested_threshold = float(threshold)
+            except (TypeError, ValueError):
+                return {"status": "error", "message": "Patrol threshold must be numeric."}
+            if not 0.0 <= requested_threshold <= 1.0:
+                return {"status": "error", "message": "Patrol threshold must be between 0 and 1."}
+            self.patrol_threshold = requested_threshold
+        with self._condition:
+            self._patrol_active = True
+            self._patrol_generation += 1
+            generation = self._patrol_generation
+            self._patrol_events.clear()
+            self._positive_frame_count = 0
+            self._armed = True
+            self._clear_since = None
+        self._patrol_thread = threading.Thread(target=self._patrol_loop, args=(generation,), name="patrol-inference", daemon=True)
+        self._patrol_thread.start()
+        return {"status": "ready", "detector": status.get("detector"), "threshold": self.patrol_threshold}
+
+    def end_patrol(self) -> dict[str, Any]:
+        with self._condition:
+            self._patrol_active = False
+            self._patrol_generation += 1
+            self._positive_frame_count = 0
+            self._armed = True
+            self._clear_since = None
+        return {"status": "ok"}
+
+    def next_patrol_detection(self) -> dict[str, Any]:
+        with self._condition:
+            if self._patrol_active and self._patrol_request_started is not None and time.monotonic() - self._patrol_request_started > 30:
+                self._patrol_model_error = "Roboflow patrol inference timed out."
+                self._patrol_active = False
+            if self._patrol_model_error:
+                return {"status": "error", "message": self._patrol_model_error}
+            if self._error:
+                return {"status": "error", "message": self._error}
+            event = self._patrol_events[0] if self._patrol_events else None
+            return {"status": "detected", "detection": event} if event else {"status": "no_data"}
+
+    def acknowledge_patrol_detection(self, observation_id: str) -> dict[str, Any]:
+        with self._condition:
+            if self._patrol_events and self._patrol_events[0].get("observation_id") == observation_id:
+                self._patrol_events.popleft()
+                return {"status": "ok"}
+            return {"status": "not_found"}
+
+    def capture(self) -> dict[str, Any]:
+        sequence, _, jpeg = self.wait_for_frame(timeout=5.0)
+        return {"status": "captured", "sequence": sequence, "image_base64": base64.b64encode(jpeg).decode("ascii")}
+
+    def capture_obstacle(self) -> dict[str, Any]:
+        with self._condition:
+            sequence = self._sequence
+        deadline = time.monotonic() + 8.0
+        result = None
+        while time.monotonic() < deadline:
+            try:
+                self.wait_for_frame(after_sequence=sequence, timeout=max(0.1, deadline - time.monotonic()))
+            except TimeoutError:
+                if result is None:
+                    raise
+                break
+            with self._condition:
+                sequence = self._sequence
+                result = {"status": "captured", "sequence": sequence,
+                          "image_base64": base64.b64encode(self._jpeg).decode("ascii"),
+                          "detections": list(self._obstacle_detections), "width": self.width,
+                          "model_error": self._obstacle_model_error}
+            if not result["model_error"] or "unavailable (ValueError)" not in result["model_error"]:
+                break
+        if result is None:
+            raise TimeoutError("No camera frame available for obstacle evidence.")
+        return result
 
     def scan(
         self,
@@ -134,19 +259,72 @@ class CameraFrames:
             cameras = _imx500_cameras()
             if not cameras:
                 raise RuntimeError("No IMX500 AI Camera was detected.")
-            camera = Picamera2(cameras[0][0])
+            detector = None
+            intrinsics = None
+            try:
+                from picamera2.devices import IMX500
+                from picamera2.devices.imx500 import NetworkIntrinsics
+                model = os.getenv("LIBOT_IMX500_OBSTACLE_MODEL", "/usr/share/imx500-models/imx500_network_ssd_mobilenetv2_fpnlite_320x320_pp.rpk")
+                detector = IMX500(model)
+                intrinsics = detector.network_intrinsics or NetworkIntrinsics()
+                intrinsics.task = "object detection"
+                if intrinsics.labels is None:
+                    from pathlib import Path
+                    intrinsics.labels = Path(__file__).with_name("coco_labels.txt").read_text(encoding="utf-8").splitlines()
+                intrinsics.update_with_defaults()
+                camera_index = detector.camera_num
+            except Exception as exc:
+                self._obstacle_model_error = f"IMX500 obstacle model unavailable ({type(exc).__name__})."
+                detector = None
+                camera_index = cameras[0][0]
+            camera = Picamera2(camera_index)
             camera.configure(camera.create_preview_configuration(
-                main={"size": (self.width, self.height), "format": "RGB888"}
+                # Picamera2's RGB888 array is BGR-ordered; BGR888 yields RGB bytes for Pillow.
+                main={"size": (self.width, self.height), "format": "BGR888"}
             ))
             camera.start()
             while not self._stop.is_set():
                 captured_at = time.monotonic()
-                frame = camera.capture_array()
+                request = camera.capture_request()
+                try:
+                    frame = request.make_array("main")
+                    detections = []
+                    model_error = self._obstacle_model_error
+                    if detector is not None:
+                        try:
+                            metadata = request.get_metadata()
+                            outputs = detector.get_outputs(metadata, add_batch=True)
+                            if outputs is None:
+                                raise ValueError("Inference output unavailable for this frame")
+                            labels = intrinsics.labels
+                            if intrinsics.ignore_dash_labels:
+                                labels = [label for label in labels if label and label != "-"]
+                            boxes, scores, classes = outputs[0][0], outputs[1][0], outputs[2][0]
+                            input_w, input_h = detector.get_input_size()
+                            if intrinsics.bbox_normalization:
+                                boxes = boxes / input_h
+                            if intrinsics.bbox_order == "xy":
+                                boxes = boxes[:, [1, 0, 3, 2]]
+                            for box, score, category in zip(boxes, scores, classes):
+                                score, category = float(score), int(category)
+                                if score < self.obstacle_threshold or not 0 <= category < len(labels) or labels[category] == "-":
+                                    continue
+                                x, y, w, h = detector.convert_inference_coords(box, metadata, camera)
+                                detections.append({"label": labels[category], "confidence": score,
+                                                   "box": [int(x), int(y), int(w), int(h)]})
+                            model_error = None
+                        except Exception as exc:
+                            model_error = f"IMX500 inference unavailable ({type(exc).__name__})."
+                finally:
+                    request.release()
                 output = io.BytesIO()
                 Image.fromarray(frame).save(output, format="JPEG", quality=self.jpeg_quality)
+                jpeg = output.getvalue()
                 with self._condition:
                     self._frame = frame
-                    self._jpeg = output.getvalue()
+                    self._jpeg = jpeg
+                    self._obstacle_detections = detections
+                    self._obstacle_model_error = model_error
                     self._sequence += 1
                     self._condition.notify_all()
                 self._stop.wait(max(0.0, (1.0 / self.fps) - (time.monotonic() - captured_at)))
@@ -162,6 +340,57 @@ class CameraFrames:
                 except Exception:
                     pass
 
+    def _patrol_loop(self, generation: int) -> None:
+        from hardware.roboflow_patrol import create_client, detect_leaning_book
+        sequence = -1
+        try:
+            client = create_client(os.environ["ROBOFLOW_API_KEY"])
+            while not self._stop.is_set():
+                with self._condition:
+                    if not self._patrol_active or generation != self._patrol_generation:
+                        return
+                sequence, _, jpeg = self.wait_for_frame(sequence, timeout=12.0)
+                with self._patrol_request_lock:
+                    with self._condition:
+                        if not self._patrol_active or generation != self._patrol_generation:
+                            return
+                        self._patrol_request_started = time.monotonic()
+                    try:
+                        detection = detect_leaning_book(client, jpeg, self.patrol_threshold)
+                    finally:
+                        with self._condition:
+                            self._patrol_request_started = None
+                now = time.monotonic()
+                with self._condition:
+                    if not self._patrol_active or generation != self._patrol_generation:
+                        return
+                    if detection:
+                        self._clear_since = None
+                        self._positive_frame_count += 1
+                        if self._armed and self._positive_frame_count >= self.patrol_consecutive_frames:
+                            self._armed = False
+                            self._patrol_events.append({
+                                "observation_id": str(uuid.uuid4()),
+                                "category": "LEANING_BOOK_PRESENT",
+                                "confidence": detection["confidence"],
+                                "tilt_degrees": detection["tilt_degrees"],
+                                "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+                                "image_base64": base64.b64encode(jpeg).decode("ascii"),
+                            })
+                    else:
+                        self._positive_frame_count = 0
+                        if self._clear_since is None:
+                            self._clear_since = now
+                        elif not self._armed and now - self._clear_since >= self.patrol_rearm_clear_sec:
+                            self._armed = True
+                self._stop.wait(1.0)
+        except Exception as exc:
+            with self._condition:
+                if generation == self._patrol_generation and self._patrol_active:
+                    # Avoid exposing credentials or full SDK request details in logs/responses.
+                    self._patrol_model_error = f"Roboflow patrol inference failed ({type(exc).__name__})."
+                    self._patrol_active = False
+
 
 class ScannerRequestHandler(StreamRequestHandler):
     def handle(self) -> None:
@@ -173,6 +402,18 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = {"status": "error", "message": "Request must be a JSON object."}
             elif payload.get("command") == "ping":
                 response = camera.probe()
+            elif payload.get("command") == "patrol_begin":
+                response = camera.begin_patrol(payload.get("threshold"))
+            elif payload.get("command") == "patrol_end":
+                response = camera.end_patrol()
+            elif payload.get("command") == "patrol_detection":
+                response = camera.next_patrol_detection()
+            elif payload.get("command") == "patrol_detection_ack":
+                response = camera.acknowledge_patrol_detection(str(payload.get("observation_id", "")))
+            elif payload.get("command") == "capture_obstacle":
+                response = camera.capture_obstacle()
+            elif payload.get("command") == "capture":
+                response = camera.capture()
             elif payload.get("command") == "scan":
                 try:
                     timeout_sec = min(max(float(payload.get("timeout_sec", 5)), 0.0), 120.0)
@@ -271,9 +512,14 @@ def main() -> None:
     parser.add_argument("--stream-port", type=int, default=9012, help="Realtime camera HTTP port.")
     parser.add_argument("--stream-fps", type=float, default=10.0, help="MJPEG frame rate (default: 10).")
     parser.add_argument("--stream-token", default=os.getenv("LIBOT_CAMERA_STREAM_TOKEN"))
+    parser.add_argument("--patrol-threshold", type=float, default=0.70)
+    parser.add_argument("--patrol-consecutive-frames", type=int, default=3)
+    parser.add_argument("--patrol-rearm-clear-sec", type=float, default=2.0)
     args = parser.parse_args()
 
-    camera = CameraFrames(fps=args.stream_fps)
+    camera = CameraFrames(fps=args.stream_fps,
+                          patrol_threshold=args.patrol_threshold, patrol_consecutive_frames=args.patrol_consecutive_frames,
+                          patrol_rearm_clear_sec=args.patrol_rearm_clear_sec)
     scanner = ScannerServer((args.host, args.port), camera)
     stream = CameraStreamServer((args.stream_host, args.stream_port), camera, args.stream_token)
     stream_thread = threading.Thread(target=stream.serve_forever, name="camera-http", daemon=True)

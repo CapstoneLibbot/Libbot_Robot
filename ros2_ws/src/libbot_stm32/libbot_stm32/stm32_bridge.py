@@ -11,7 +11,7 @@ from sensor_msgs.msg import BatteryState, Imu, Range
 from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 
-from libbot_stm32.protocol import parse_imu_line, parse_range_line
+from libbot_stm32.protocol import limited_range_m, parse_imu_line, parse_range_line
 
 
 class STM32Bridge(Node):
@@ -67,6 +67,10 @@ class STM32Bridge(Node):
             'left': self.create_publisher(Range, '/range/left', 10),
             'right': self.create_publisher(Range, '/range/right', 10),
             'rear': self.create_publisher(Range, '/range/rear', 10),
+        }
+        self.limited_range_publishers = {
+            name: self.create_publisher(Range, f'/range_limited/{name}', 10)
+            for name in ('front', 'left', 'right', 'rear')
         }
         self.tf_broadcaster = TransformBroadcaster(self)
 
@@ -358,6 +362,15 @@ class STM32Bridge(Node):
                 # close obstacle. A max-range reading also clears RangeLayer.
                 msg.range = msg.max_range
             self.range_publishers[name].publish(msg)
+
+            limited = Range()
+            limited.header = msg.header
+            limited.radiation_type = msg.radiation_type
+            limited.field_of_view = msg.field_of_view
+            limited.min_range = msg.min_range
+            limited.max_range = 0.5
+            limited.range = limited_range_m(distances[index], bool(valid_mask & (1 << index)))
+            self.limited_range_publishers[name].publish(limited)
 
         if blocked_mask != self.last_blocked_mask:
             self.last_blocked_mask = blocked_mask

@@ -4,8 +4,12 @@ import json
 import hashlib
 import math
 import os
+import base64
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from urllib import parse, request
+from urllib.error import HTTPError
 
 from core.context import RobotContext
 from steps.base_step import BaseStep
@@ -106,7 +110,7 @@ class ProcessDataStep(BaseStep):
                     f"{base_url}/api/workflow-data/inventory/scan",
                     method="POST",
                     body={
-                        "missionId": payload.get("mission_id") or context.get("mission_id"),
+                        "jobId": payload.get("job_id") or context.get("job_id"),
                         "runtimeId": payload.get("runtime_id") or runtime_id,
                         "barcode": payload.get("barcode"),
                         "shelfCode": payload.get("shelf_code"),
@@ -118,7 +122,7 @@ class ProcessDataStep(BaseStep):
                     f"{base_url}/api/workflow-data/inventory/reports",
                     method="POST",
                     body={
-                        "missionId": payload.get("mission_id") or context.get("mission_id"),
+                        "jobId": payload.get("job_id") or context.get("job_id"),
                         "runtimeId": payload.get("runtime_id") or runtime_id,
                         "shelfCode": payload.get("shelf_code"),
                         "scopeType": payload.get("scope_type", "SHELF"),
@@ -141,18 +145,20 @@ class ProcessDataStep(BaseStep):
                     f"{base_url}/api/workflow-data/patrol/observations",
                     method="POST",
                     body={
-                        "missionId": payload.get("mission_id") or context.get("mission_id"),
+                        "jobId": payload.get("job_id") or context.get("job_id"),
                         "runtimeId": payload.get("runtime_id") or runtime_id,
                         "observation": payload.get("observation"),
                     },
                 )
+            elif self.operation == "CAPTURE_PATROL_ENDPOINT":
+                data = self._capture_patrol_endpoint(payload, runtime_id, base_url, context)
             elif self.operation == "FINALIZE_PATROL":
                 self._require_base_url(base_url)
                 data = self._json_request(
                     f"{base_url}/api/workflow-data/patrol/reports",
                     method="POST",
                     body={
-                        "missionId": payload.get("mission_id") or context.get("mission_id"),
+                        "jobId": payload.get("job_id") or context.get("job_id"),
                         "runtimeId": payload.get("runtime_id") or runtime_id,
                     },
                 )
@@ -164,12 +170,18 @@ class ProcessDataStep(BaseStep):
                 "GENERATE_PATROL_REPORT",
             }:
                 self._require_base_url(base_url)
-                action_payload = payload if isinstance(payload, dict) else {}
+                action_payload = dict(payload) if isinstance(payload, dict) else {}
+                if self.operation == "UPDATE_PATH_COVERAGE":
+                    action_payload["status"] = "AUTO"
+                    action_payload["move_status"] = context.get("move_status")
+                    action_payload["move_message"] = context.get("move_message")
+                if self.operation == "GENERATE_PATROL_REPORT":
+                    action_payload.setdefault("target_endpoints", context.get("target_endpoints"))
                 action_response = self._json_request(
                     f"{base_url}/api/workflow-data/patrol/actions",
                     method="POST",
                     body={
-                        "missionId": action_payload.get("mission_id") or context.get("mission_id"),
+                        "jobId": action_payload.get("job_id") or context.get("job_id"),
                         "runtimeId": action_payload.get("runtime_id") or runtime_id,
                         "action": self.operation,
                         "payload": action_payload,
@@ -195,14 +207,99 @@ class ProcessDataStep(BaseStep):
         context.set("processed_data", result)
         return result
 
+    def _capture_patrol_endpoint(
+        self,
+        payload: Any,
+        runtime_id: str,
+        base_url: str,
+        context: RobotContext,
+    ) -> Dict[str, Any]:
+        values = payload if isinstance(payload, dict) else {}
+        job_id = str(values.get("job_id") or context.get("job_id") or context.get("task_id") or "")
+        execution_id = str(values.get("execution_id") or context.get("execution_id") or "")
+        path_id = str(values.get("path_id") or "")
+        endpoint_id = str(values.get("endpoint_id") or "")
+        endpoint_name = str(values.get("endpoint_name") or "")
+        evidence_id = str(uuid.uuid4())
+        if runtime_id == "sim":
+            self._require_base_url(base_url)
+            result = self._json_request(
+                f"{base_url}/api/workflow-data/patrol/captures/simulation",
+                method="POST",
+                body={
+                    "jobId": job_id,
+                    "executionId": execution_id,
+                    "pathId": path_id,
+                    "evidenceId": evidence_id,
+                    "endpointId": endpoint_id,
+                    "endpointName": endpoint_name,
+                },
+            )
+            return {"capture_status": "SIMULATED", "evidence_id": evidence_id, **(result if isinstance(result, dict) else {})}
+
+        self._require_base_url(base_url)
+        from hardware.barcode_scanner import BarcodeScanner
+        from hardware.patrol_evidence import PatrolEvidenceUploader
+
+        detector = self.config.get("_patrol_capture")
+        detector = detector if isinstance(detector, dict) else {}
+        scanner = BarcodeScanner({"device": detector.get("device") or self.config.get("device")})
+        captured_at = datetime.now(timezone.utc).isoformat()
+        image: Optional[bytes] = None
+        message = None
+        move_status = values.get("move_status") or context.get("move_status")
+        if str(move_status or "").upper() == "COMPLETED":
+            try:
+                capture = scanner.patrol_command("capture", timeout_sec=10.0)
+                if capture.get("status") == "captured" and capture.get("image_base64"):
+                    image = base64.b64decode(str(capture["image_base64"]), validate=True)
+                else:
+                    message = str(capture.get("message") or "Camera did not return a JPEG frame.")
+            except (OSError, ValueError, TypeError) as exc:
+                message = f"Endpoint camera capture failed ({type(exc).__name__})."
+        else:
+            message = str(move_status or "Robot did not reach the endpoint.")
+
+        uploader = PatrolEvidenceUploader(
+            base_url, job_id, runtime_id, execution_id, timeout_sec=self.timeout_sec,
+        )
+        upload = uploader.upload_and_record(
+            evidence_id=evidence_id,
+            evidence_type="ENDPOINT_CAPTURE",
+            path_id=path_id,
+            image=image,
+            observed_at_utc=captured_at,
+            endpoint_id=endpoint_id,
+            endpoint_name=endpoint_name,
+            message=message,
+            notify_librarian=False,
+        )
+        capture_status = "CAPTURED" if upload.get("upload_status") == "UPLOADED" else "FAILED"
+        return {
+            "capture_status": capture_status,
+            "evidence_id": evidence_id,
+            "endpoint_id": endpoint_id,
+            "object_key": upload.get("object_key"),
+            "message": message or upload.get("upload_error"),
+        }
+
     def _json_request(self, url: str, method: str = "GET", body: Any = None) -> Any:
         payload = None if body is None else json.dumps(body).encode("utf-8")
         http_request = request.Request(url, data=payload, method=method)
         http_request.add_header("Accept", "application/json")
         if payload is not None:
             http_request.add_header("Content-Type", "application/json")
-        with request.urlopen(http_request, timeout=self.timeout_sec) as response:
-            return json.loads(response.read().decode("utf-8"))
+        try:
+            with request.urlopen(http_request, timeout=self.timeout_sec) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            response_body = exc.read().decode("utf-8", errors="replace")
+            try:
+                error_payload = json.loads(response_body)
+            except json.JSONDecodeError:
+                error_payload = {}
+            detail = error_payload.get("message") or error_payload.get("detail") or response_body.strip()
+            raise ValueError(f"Backend returned HTTP {exc.code}: {detail or exc.reason}") from exc
 
     def _require_base_url(self, base_url: str) -> None:
         if not base_url:
@@ -212,8 +309,8 @@ class ProcessDataStep(BaseStep):
         canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         fingerprint = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
         execution_id = str(context.get("execution_id") or "legacy")
-        mission_id = str(context.get("mission_id") or "mission")
-        return f"{mission_id}:{execution_id}:{self.operation}:{fingerprint}"
+        job_id = str(context.get("job_id") or "job")
+        return f"{job_id}:{execution_id}:{self.operation}:{fingerprint}"
 
     def _resolve_backend_base_url(self, context: RobotContext) -> str:
         # The API request host may be `localhost`, which refers to the robot

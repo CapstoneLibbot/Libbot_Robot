@@ -29,6 +29,7 @@ class NavigationController:
         started_at = time.monotonic()
         target = goal.get("target") or {}
         timeout_sec = float(goal.get("timeout_sec") or 60.0)
+        deadline = min(started_at + timeout_sec, float(goal.get("deadline_monotonic") or float("inf")))
 
         if "x" not in target or "y" not in target:
             return self._result(
@@ -90,7 +91,7 @@ class NavigationController:
                 self.action_name,
             )
 
-            if not action_client.wait_for_server(timeout_sec=10.0):
+            if not action_client.wait_for_server(timeout_sec=max(0.0, min(10.0, deadline - time.monotonic()))):
                 return self._result(
                     "FAILED",
                     "NAV2_UNAVAILABLE",
@@ -135,7 +136,7 @@ class NavigationController:
             rclpy.spin_until_future_complete(
                 node,
                 send_future,
-                timeout_sec=10.0,
+                timeout_sec=max(0.0, min(10.0, deadline - time.monotonic())),
             )
 
             if not send_future.done():
@@ -164,7 +165,7 @@ class NavigationController:
             rclpy.spin_until_future_complete(
                 node,
                 result_future,
-                timeout_sec=timeout_sec,
+                timeout_sec=max(0.0, deadline - time.monotonic()),
             )
 
             if not result_future.done():
@@ -252,14 +253,16 @@ class NavigationController:
             rclpy.spin_once(node, timeout_sec=min(0.1, deadline - time.monotonic()))
         return node.get_clock().now().nanoseconds > 0
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         with self._goal_lock:
             goal_handle = self._goal_handle
-        if goal_handle is not None:
-            try:
-                goal_handle.cancel_goal_async()
-            except Exception:
-                pass
+        if goal_handle is None:
+            return False
+        try:
+            goal_handle.cancel_goal_async()
+            return True
+        except Exception:
+            return False
 
     def _result(
         self,
