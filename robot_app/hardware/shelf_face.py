@@ -190,6 +190,10 @@ def detect_shelf_face(scan: Any, sensor_pose: dict, footprint=FOOTPRINT, expecte
         # A unique closest face directly in front of the robot can be
         # distinguished from a separate, recessed surface off to the side.
         if len(centered) != 1 or centered[0] is not candidates[0]:
+            fragmented = _fragmented_front(groups, footprint)
+            if (fragmented is not None
+                    and fragmented["line_distance_m"] <= candidates[0]["line_distance_m"] + 0.04):
+                return fragmented
             raise ValueError("Multiple possible shelf faces")
         candidates = centered
     selected = max(candidates, key=lambda item: item["length_m"])
@@ -206,5 +210,9 @@ def detect_shelf_face(scan: Any, sensor_pose: dict, footprint=FOOTPRINT, expecte
                     and max(xs) - min(xs) <= 0.05
                     and min(ys) <= 0.22 and max(ys) >= -0.22
                     and sum(x for x in xs) / len(xs) < selected["line_distance_m"] - 0.08):
+                fragmented = _fragmented_front(groups, footprint)
+                if (fragmented is not None
+                        and fragmented["line_distance_m"] < selected["line_distance_m"] - 0.06):
+                    return fragmented
                 raise ValueError("Multiple possible shelf faces")
     return front or selected

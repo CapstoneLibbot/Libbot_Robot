@@ -138,3 +138,40 @@ def test_recorded_history_shelf_uses_fragmented_front_not_recessed_surface():
         sample["ranges"] = [value if value is not None else math.inf for value in sample["ranges"]]
         face = detect_shelf_face(SimpleNamespace(**sample), {"x": -0.1, "y": 0.0, "yaw": 0.0})
         assert 0.28 <= face["clearance_m"] <= 0.36
+
+
+def test_recorded_multishelf_history_front_beats_recessed_candidates():
+    samples = json.loads((Path(__file__).parent / "fixtures" / "history_shelf_multishelf_failure.json").read_text())
+    for sample in samples:
+        sample["ranges"] = [value if value is not None else math.inf for value in sample["ranges"]]
+        face = detect_shelf_face(SimpleNamespace(**sample), {"x": -0.1, "y": 0.0, "yaw": 0.0})
+        assert 0.37 <= face["clearance_m"] <= 0.41
+        assert abs(face["normal_y"]) < 0.12
+
+
+def test_history_front_at_changed_robot_pose():
+    sample = json.loads((Path(__file__).parent / "fixtures" / "history_shelf_lidar.json").read_text())[0]
+    old = (-1.520441, 0.913107, 1.622579)
+    new = (-1.564857, 0.873696, 1.444196)
+    values = [math.inf] * len(sample["ranges"])
+    amin, increment = sample["angle_min"], sample["angle_increment"]
+    for i, distance in enumerate(sample["ranges"]):
+        if distance is None or not math.isfinite(distance):
+            continue
+        angle = amin + i * increment
+        x, y = -0.1 + distance * math.cos(angle), distance * math.sin(angle)
+        wx = old[0] + math.cos(old[2]) * x - math.sin(old[2]) * y
+        wy = old[1] + math.sin(old[2]) * x + math.cos(old[2]) * y
+        dx, dy = wx - new[0], wy - new[1]
+        x = math.cos(new[2]) * dx + math.sin(new[2]) * dy + 0.1
+        y = -math.sin(new[2]) * dx + math.cos(new[2]) * dy
+        index = round((math.atan2(y, x) - amin) / increment)
+        if 0 <= index < len(values):
+            values[index] = min(values[index], math.hypot(x, y))
+    for i in range(1, len(values) - 1):
+        if (not math.isfinite(values[i]) and math.isfinite(values[i - 1]) and math.isfinite(values[i + 1])
+                and abs(values[i - 1] - values[i + 1]) < 0.04):
+            values[i] = (values[i - 1] + values[i + 1]) / 2
+    sample["ranges"] = values
+    face = detect_shelf_face(SimpleNamespace(**sample), {"x": -0.1, "y": 0.0, "yaw": 0.0})
+    assert 0.32 <= face["clearance_m"] <= 0.37
