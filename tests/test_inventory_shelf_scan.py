@@ -69,6 +69,31 @@ def test_inventory_alignment_failure_reports_nav_result_and_actual_goal(monkeypa
     assert result["current_pose"] == gateway.pose
 
 
+@pytest.mark.parametrize("two_endpoints", [False, True])
+def test_initial_alignment_shifts_temporary_path_for_single_or_two_endpoints(monkeypatch, two_endpoints):
+    context, gateway = RobotContext(), Gateway()
+    start = {"endpoint_id": "a", "x": 0.0, "y": 0.0, "theta": 0.0, "map_id": "map-1"}
+    end = {"endpoint_id": "b", "x": 0.0, "y": 0.3, "theta": 0.0, "map_id": "map-1"}
+    shelf = {"shelf_id": "shelf-1", "start_endpoint": start}
+    if two_endpoints:
+        shelf["end_endpoint"] = end
+    context.set("current_shelf", shelf)
+    monkeypatch.setattr("steps.move.NavigationController.navigate", lambda self, goal: {"move_status": "COMPLETED"})
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.move_to", lambda *args: None)
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.wait_stopped", lambda *args: None)
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_to_shelf", lambda *args: {
+        "clearance_m": 0.4, "pose": {"x": 0.1, "y": 0.0, "yaw": 0.0}})
+    result = MoveStep({"_inventory_shelf_scan": True, "_runtime_gateway": gateway}).execute(context)
+    assert result["move_status"] == "COMPLETED"
+    assert context.get("inventory_scan_start")["x"] == pytest.approx(0.1)
+    assert context.get("inventory_scan_start")["endpoint_id"] == "a"
+    assert context.get("inventory_scan_complete") is (not two_endpoints)
+    if two_endpoints:
+        assert context.get("inventory_scan_end")["x"] == pytest.approx(0.1)
+        assert context.get("inventory_scan_end")["endpoint_id"] == "b"
+    assert start["x"] == end["x"] == 0.0
+
+
 def test_selects_nearest_endpoint_from_inventory_scope(monkeypatch):
     context = RobotContext()
     shelf = {
@@ -128,6 +153,10 @@ def run_inventory(monkeypatch, distance, scans, blocked=False):
         gateway.pose.update(target)
     monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.move_to", move_to)
     monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.wait_stopped", lambda self, context: None)
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_to_shelf",
+                        lambda self, context: {"clearance_m": 0.4, "pose": gateway._lookup_map_pose()})
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_and_shift_path",
+                        lambda self, context: {"clearance_m": 0.4, "pose": gateway._lookup_map_pose(), "shift_x": 0, "shift_y": 0})
     verified = []
     def verify(self, context):
         verified.append(context.get("scanned_items"))
@@ -221,6 +250,10 @@ def test_multiple_shelves_clear_previous_scan_and_generate_report(monkeypatch):
     monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.move_to",
                         lambda self, target, context: gateway.pose.update(target))
     monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.wait_stopped", lambda self, context: None)
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_to_shelf",
+                        lambda self, context: {"clearance_m": 0.4, "pose": gateway._lookup_map_pose()})
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_and_shift_path",
+                        lambda self, context: {"clearance_m": 0.4, "pose": gateway._lookup_map_pose(), "shift_x": 0, "shift_y": 0})
     verified, reports = [], []
     def process(self, context):
         if self.operation == "VERIFY_BOOK":

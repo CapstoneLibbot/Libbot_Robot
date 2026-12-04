@@ -6,6 +6,16 @@ import time
 import uuid
 from typing import Any, Dict
 
+from hardware.shelf_face import FOOTPRINT, detect_shelf_face
+
+
+def shift_scan_path(context: Any, dx: float, dy: float) -> None:
+    """Shift transient scan poses only; endpoint records stay unchanged."""
+    for key in ("inventory_scan_start", "inventory_scan_end"):
+        point = context.get(key)
+        if isinstance(point, dict):
+            context.set(key, {**point, "x": float(point["x"]) + dx, "y": float(point["y"]) + dy})
+
 
 def _bounded_correction(error: float, tolerance: float, gain: float, minimum: float, maximum: float) -> float:
     """Apply a small bounded correction only while outside the stop tolerance."""
@@ -56,6 +66,192 @@ class ShelfMotionController:
                 stationary_since = None
             time.sleep(0.05)
         raise RuntimeError("Robot did not stop or odometry is stale.")
+
+    def _shelf_settings(self) -> tuple[float, float, float, float, float]:
+        target = float(self.settings.get("shelf_clearance_m", 0.40))
+        tolerance = float(self.settings.get("shelf_clearance_tolerance_m", 0.03))
+        speed = float(self.settings.get("shelf_adjust_speed_mps", 0.05))
+        travel = float(self.settings.get("shelf_adjust_max_travel_m", 0.25))
+        timeout = float(self.settings.get("shelf_adjust_timeout_sec", 20.0))
+        if not all(math.isfinite(value) for value in (target, tolerance, speed, travel, timeout)) or not (
+                0.20 <= target <= 0.65 and 0.005 <= tolerance <= 0.05
+                and 0 < speed <= 0.05 and 0 < travel <= 0.25 and 0 < timeout <= 60):
+            raise ValueError("Invalid shelf alignment settings")
+        return target, tolerance, speed, travel, timeout
+
+    def _read_shelf_face(self) -> tuple[int, dict]:
+        from rclpy.time import Time
+        with self.gateway._lock:
+            scan = self.gateway._patrol_scan
+            sequence = self.gateway._patrol_scan_sequence
+            scan_at = self.gateway._last_scan_monotonic
+        if scan is None or scan_at is None or time.monotonic() - scan_at > 1.0:
+            raise RuntimeError("LiDAR data is unavailable or stale during shelf alignment.")
+        stamp = Time.from_msg(scan.header.stamp)
+        now_ns = self.gateway._node.get_clock().now().nanoseconds
+        if stamp.nanoseconds <= 0 or not -100_000_000 <= now_ns - stamp.nanoseconds <= 1_000_000_000:
+            raise RuntimeError("LiDAR timestamp is stale during shelf alignment.")
+        try:
+            if self.gateway._tf_buffer is None or not scan.header.frame_id:
+                raise ValueError("LiDAR transform is unavailable")
+            transform = self.gateway._tf_buffer.lookup_transform("base_footprint", scan.header.frame_id, stamp).transform
+        except Exception as exc:
+            raise RuntimeError("LiDAR transform is unavailable during shelf alignment.") from exc
+        q = transform.rotation
+        pose = {"x": float(transform.translation.x), "y": float(transform.translation.y),
+                "yaw": math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))}
+        try:
+            footprint = self.settings.get("shelf_robot_footprint_m", FOOTPRINT)
+            if (not isinstance(footprint, (list, tuple)) or len(footprint) < 3
+                    or any(not isinstance(point, (list, tuple)) or len(point) != 2
+                           or not all(math.isfinite(float(value)) for value in point)
+                           for point in footprint)):
+                raise ValueError("Invalid robot footprint for shelf alignment")
+            footprint = tuple((float(x), float(y)) for x, y in footprint)
+            face = detect_shelf_face(scan, pose, footprint)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        return sequence, face
+
+    def _fresh_map_pose(self) -> dict:
+        from rclpy.time import Time
+        try:
+            stamped = self.gateway._tf_buffer.lookup_transform("map", "base_footprint", Time())
+            stamp_ns = stamped.header.stamp.sec * 1_000_000_000 + stamped.header.stamp.nanosec
+            age = (self.gateway._node.get_clock().now().nanoseconds - stamp_ns) / 1e9
+            if stamp_ns <= 0 or not -0.2 <= age <= 1.0:
+                raise ValueError("stale transform")
+            transform, q = stamped.transform, stamped.transform.rotation
+            pose = {"x": float(transform.translation.x), "y": float(transform.translation.y),
+                    "yaw": math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))}
+            if not all(math.isfinite(value) for value in pose.values()):
+                raise ValueError("non-finite pose")
+            return pose
+        except Exception as exc:
+            raise RuntimeError("Robot pose unavailable or stale during shelf alignment.") from exc
+
+    def align_to_shelf(self, context: Any) -> dict:
+        """Stop, then slowly correct clearance using new LiDAR samples."""
+        import rclpy
+        from geometry_msgs.msg import Twist
+        from lifecycle_msgs.srv import GetState
+
+        target, tolerance, speed, max_travel, timeout = self._shelf_settings()
+        self.wait_stopped(context)
+        start_pose = self._fresh_map_pose()
+        node = rclpy.create_node(f"libot_shelf_align_{uuid.uuid4().hex[:8]}")
+        publisher = node.create_publisher(Twist, "/cmd_vel_nav", 10)
+        client = node.create_client(GetState, "/collision_monitor/get_state")
+        deadline = time.monotonic() + timeout
+        last_sequence, stable_count, previous = -1, 0, None
+        stable_since = None
+        last_pose = start_pose
+        last_time = time.monotonic()
+        distance_travelled = 0.0
+        try:
+            if not client.wait_for_service(timeout_sec=2.0):
+                raise RuntimeError("Collision monitor is unavailable.")
+            next_check, state_future = 0.0, None
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                if self.cancelled.is_set() or context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
+                    raise RuntimeError("Shelf alignment cancelled.")
+                if self.gateway.localization_state != "LOCALIZED":
+                    raise RuntimeError("Localization was lost during shelf alignment.")
+                with self.gateway._lock:
+                    if now - (self.gateway._last_odom_monotonic or 0) > 1.0:
+                        raise RuntimeError("Odometry is stale during shelf alignment.")
+                    odom_speed = math.hypot(float(self.gateway.twist["linearX"]), float(self.gateway.twist["linearY"]))
+                if not math.isfinite(odom_speed):
+                    raise RuntimeError("Odometry is invalid during shelf alignment.")
+                current = self._fresh_map_pose()
+                delta = math.hypot(current["x"] - last_pose["x"], current["y"] - last_pose["y"])
+                distance_travelled += max(delta, odom_speed * max(0.0, now - last_time))
+                last_pose, last_time = current, now
+                if distance_travelled > max_travel:
+                    raise RuntimeError("Shelf alignment exceeded the travel limit.")
+                if state_future is None and now >= next_check:
+                    state_future = client.call_async(GetState.Request())
+                    next_check = now + 0.5
+                rclpy.spin_once(node, timeout_sec=0.05)
+                if state_future is not None:
+                    if state_future.done():
+                        if state_future.result() is None or state_future.result().current_state.label != "active":
+                            raise RuntimeError("Collision monitor is not active.")
+                        state_future = None
+                    elif now >= next_check:
+                        raise RuntimeError("Collision monitor state timed out.")
+                    else:
+                        publisher.publish(Twist())
+                        continue
+                sequence, face = self._read_shelf_face()
+                if sequence == last_sequence:
+                    publisher.publish(Twist())
+                    continue
+                last_sequence = sequence
+                if previous and abs(face["clearance_m"] - previous["clearance_m"]) <= 0.04 and abs(face["normal_y"] - previous["normal_y"]) <= 0.1:
+                    stable_count += 1
+                else:
+                    stable_count = 1
+                previous = face
+                if stable_count < 3:
+                    publisher.publish(Twist())
+                    continue
+                error = face["clearance_m"] - target
+                if abs(error) <= tolerance:
+                    publisher.publish(Twist())
+                    stable_since = stable_since or now
+                    if now - stable_since >= 0.5:
+                        self.wait_stopped(context)
+                        _, verified = self._read_shelf_face()
+                        if abs(verified["clearance_m"] - target) > tolerance:
+                            stable_since = None
+                            continue
+                        context.set("inventory_shelf_clearance_m", verified["clearance_m"])
+                        return {"clearance_m": verified["clearance_m"], "pose": self._fresh_map_pose()}
+                    continue
+                stable_since = None
+                if abs(error) / face["normal_x"] > max_travel - distance_travelled:
+                    raise RuntimeError("Shelf alignment requires more than the travel limit.")
+                direction = math.copysign(1.0, error)
+                projected = {"x": current["x"] + direction * speed * math.cos(current["yaw"]),
+                             "y": current["y"] + direction * speed * math.sin(current["yaw"])}
+                if self.gateway.navigation_zone_blocking_action("GOAL", projected):
+                    raise RuntimeError("Shelf alignment enters a restricted navigation zone.")
+                command = Twist()
+                command.linear.x = direction * min(speed, max(0.01, abs(error) * 0.5))
+                publisher.publish(command)
+            raise RuntimeError("Shelf alignment timed out.")
+        finally:
+            for _ in range(3):
+                publisher.publish(Twist())
+                rclpy.spin_once(node, timeout_sec=0.05)
+            node.destroy_node()
+
+    def align_and_shift_path(self, context: Any) -> dict:
+        before = self._fresh_map_pose()
+        result = self.align_to_shelf(context)
+        after = result.get("pose")
+        if not after:
+            raise RuntimeError("Robot pose unavailable after shelf alignment.")
+        dx, dy = after["x"] - before["x"], after["y"] - before["y"]
+        shift_scan_path(context, dx, dy)
+        context.set("current_pose", after)
+        return {**result, "shift_x": dx, "shift_y": dy}
+
+    def _correct_scan_clearance(self, context: Any, target: dict, publish_stop: Any) -> bool:
+        if not context.get("_inventory_alignment_active"):
+            return False
+        _, face = self._read_shelf_face()
+        target_gap, tolerance, _, _, _ = self._shelf_settings()
+        if abs(face["clearance_m"] - target_gap) <= tolerance:
+            return False
+        publish_stop()
+        self.wait_stopped(context)
+        correction = self.align_and_shift_path(context)
+        target["x"] += correction["shift_x"]
+        target["y"] += correction["shift_y"]
+        return True
 
     def move_to(self, target: Dict[str, float], context: Any) -> None:
         if self.gateway is None or self.gateway.localization_state != "LOCALIZED":
@@ -125,6 +321,8 @@ class ShelfMotionController:
                     raise RuntimeError(f"Shelf scan pose unavailable: {exc}") from exc
                 if abs(heading_error) > 0.45:
                     raise RuntimeError("Robot heading deviated from the shelf scan orientation.")
+                if self._correct_scan_clearance(context, target, lambda: publisher.publish(Twist())):
+                    continue
                 for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
                     point = {"x": transform.translation.x + dx * fraction,
                              "y": transform.translation.y + dy * fraction}
