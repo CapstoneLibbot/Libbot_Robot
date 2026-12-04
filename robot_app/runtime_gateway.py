@@ -1550,6 +1550,29 @@ class RobotRuntimeGateway:
                 self._fail_localization_attempt(attempt_id, "NAV2_ACTIVATION_FAILED")
                 return
 
+            # The action server can be active before its TF listener has
+            # received the robot frames. Require a continuous interval of
+            # available map poses before advertising READY and auto-returning.
+            tf_deadline = time.monotonic() + 7.0
+            tf_stable_since = None
+            while self._running and time.monotonic() < tf_deadline:
+                with self._lock:
+                    if attempt_id != self._localization_attempt_id:
+                        return
+                now = time.monotonic()
+                pose = self._lookup_map_pose()
+                if pose and all(math.isfinite(float(pose.get(key, float('nan')))) for key in ("x", "y", "yaw")):
+                    tf_stable_since = tf_stable_since or now
+                    if now - tf_stable_since >= 2.0:
+                        break
+                else:
+                    tf_stable_since = None
+                time.sleep(0.1)
+            else:
+                if self._running:
+                    self._fail_localization_attempt(attempt_id, "NAV2_TF_NOT_READY")
+                return
+
             with self._lock:
                 if attempt_id != self._localization_attempt_id:
                     stale_attempt = True

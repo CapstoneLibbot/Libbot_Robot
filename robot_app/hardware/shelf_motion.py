@@ -1,20 +1,36 @@
 from __future__ import annotations
 
 import math
+import statistics
 import threading
 import time
 import uuid
+from collections import deque
 from typing import Any, Dict
 
 from hardware.shelf_face import FOOTPRINT, detect_shelf_face
 
 
-def shift_scan_path(context: Any, dx: float, dy: float) -> None:
-    """Shift transient scan poses only; endpoint records stay unchanged."""
+def _uncertain_shelf_face(exc: RuntimeError) -> bool:
+    return str(exc) in ("Shelf face is not visible with sufficient LiDAR points", "Multiple possible shelf faces")
+
+
+def shift_scan_path(context: Any, dx: float, dy: float) -> tuple[float, float]:
+    """Shift only perpendicular to a two-endpoint shelf's scan direction."""
+    start, end = context.get("inventory_scan_start"), context.get("inventory_scan_end")
+    if isinstance(start, dict) and isinstance(end, dict):
+        tx, ty = float(end["x"]) - float(start["x"]), float(end["y"]) - float(start["y"])
+        length = math.hypot(tx, ty)
+        if length <= 1e-9:
+            raise ValueError("Invalid shelf scan direction.")
+        tx, ty = tx / length, ty / length
+        along = dx * tx + dy * ty
+        dx, dy = dx - along * tx, dy - along * ty
     for key in ("inventory_scan_start", "inventory_scan_end"):
         point = context.get(key)
         if isinstance(point, dict):
             context.set(key, {**point, "x": float(point["x"]) + dx, "y": float(point["y"]) + dy})
+    return dx, dy
 
 
 def _bounded_correction(error: float, tolerance: float, gain: float, minimum: float, maximum: float) -> float:
@@ -79,7 +95,7 @@ class ShelfMotionController:
             raise ValueError("Invalid shelf alignment settings")
         return target, tolerance, speed, travel, timeout
 
-    def _read_shelf_face(self) -> tuple[int, dict]:
+    def _read_shelf_face(self, context: Any = None) -> tuple[int, dict]:
         from rclpy.time import Time
         with self.gateway._lock:
             scan = self.gateway._patrol_scan
@@ -108,7 +124,8 @@ class ShelfMotionController:
                            for point in footprint)):
                 raise ValueError("Invalid robot footprint for shelf alignment")
             footprint = tuple((float(x), float(y)) for x, y in footprint)
-            face = detect_shelf_face(scan, pose, footprint)
+            expected = self._expected_shelf_face(context) if context is not None else None
+            face = detect_shelf_face(scan, pose, footprint, expected=expected)
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
         return sequence, face
@@ -130,6 +147,41 @@ class ShelfMotionController:
         except Exception as exc:
             raise RuntimeError("Robot pose unavailable or stale during shelf alignment.") from exc
 
+    def _remember_shelf_face(self, context: Any, face: dict, pose: dict) -> None:
+        # Keep the initially verified front fixed in map coordinates for the
+        # whole shelf; noisy later observations must not move the reference.
+        if context.get("_inventory_alignment_active") and context.get("_inventory_shelf_reference") is not None:
+            return
+        yaw = pose["yaw"]
+        nx = math.cos(yaw) * face["normal_x"] - math.sin(yaw) * face["normal_y"]
+        ny = math.sin(yaw) * face["normal_x"] + math.cos(yaw) * face["normal_y"]
+        context.set("_inventory_shelf_reference", {
+            "normal_x": nx, "normal_y": ny,
+            "distance": face["line_distance_m"] + nx * pose["x"] + ny * pose["y"],
+        })
+
+    def _expected_shelf_face(self, context: Any) -> dict | None:
+        if not context.get("_inventory_alignment_active"):
+            return None
+        reference = context.get("_inventory_shelf_reference")
+        if not isinstance(reference, dict):
+            raise RuntimeError("Shelf reference is unavailable during inventory scan.")
+        pose = self._fresh_map_pose()
+        yaw = pose["yaw"]
+        nx = math.cos(yaw) * reference["normal_x"] + math.sin(yaw) * reference["normal_y"]
+        ny = -math.sin(yaw) * reference["normal_x"] + math.cos(yaw) * reference["normal_y"]
+        distance = reference["distance"] - reference["normal_x"] * pose["x"] - reference["normal_y"] * pose["y"]
+        return {"normal_x": nx, "normal_y": ny, "line_distance_m": distance}
+
+    def _check_shelf_reference(self, context: Any, face: dict) -> None:
+        expected = self._expected_shelf_face(context)
+        if expected is None:
+            return
+        nx, ny, distance = expected["normal_x"], expected["normal_y"], expected["line_distance_m"]
+        if (abs(face["line_distance_m"] - distance) > 0.06
+                or nx * face["normal_x"] + ny * face["normal_y"] < math.cos(0.20)):
+            raise RuntimeError("Multiple possible shelf faces")
+
     def align_to_shelf(self, context: Any) -> dict:
         """Stop, then slowly correct clearance using new LiDAR samples."""
         import rclpy
@@ -145,6 +197,9 @@ class ShelfMotionController:
         deadline = time.monotonic() + timeout
         last_sequence, stable_count, previous = -1, 0, None
         stable_since = None
+        uncertain_since = None
+        last_sample_at, last_command_speed = None, 0.0
+        clearance_samples = deque(maxlen=5)
         last_pose = start_pose
         last_time = time.monotonic()
         distance_travelled = 0.0
@@ -184,31 +239,69 @@ class ShelfMotionController:
                     else:
                         publisher.publish(Twist())
                         continue
-                sequence, face = self._read_shelf_face()
-                if sequence == last_sequence:
+                try:
+                    sequence, face = self._read_shelf_face(context)
+                    self._check_shelf_reference(context, face)
+                except RuntimeError as exc:
+                    if not _uncertain_shelf_face(exc):
+                        raise
                     publisher.publish(Twist())
+                    last_command_speed = 0.0
+                    stable_count, previous, stable_since = 0, None, None
+                    clearance_samples.clear()
+                    if uncertain_since is None:
+                        self.wait_stopped(context)
+                        uncertain_since = time.monotonic()
+                    if now - uncertain_since >= 2.0:
+                        raise
+                    continue
+                uncertain_since = None
+                if sequence == last_sequence:
+                    command = Twist()
+                    if last_sample_at is not None and now - last_sample_at <= 0.25:
+                        command.linear.x = last_command_speed
+                    publisher.publish(command)
                     continue
                 last_sequence = sequence
+                last_sample_at = now
                 if previous and abs(face["clearance_m"] - previous["clearance_m"]) <= 0.04 and abs(face["normal_y"] - previous["normal_y"]) <= 0.1:
                     stable_count += 1
                 else:
                     stable_count = 1
+                    clearance_samples.clear()
                 previous = face
-                if stable_count < 3:
+                clearance_samples.append(face["clearance_m"])
+                if stable_count < 3 or len(clearance_samples) < 5:
+                    last_command_speed = 0.0
                     publisher.publish(Twist())
                     continue
-                error = face["clearance_m"] - target
+                error = statistics.median(clearance_samples) - target
                 if abs(error) <= tolerance:
+                    last_command_speed = 0.0
                     publisher.publish(Twist())
                     stable_since = stable_since or now
                     if now - stable_since >= 0.5:
                         self.wait_stopped(context)
-                        _, verified = self._read_shelf_face()
-                        if abs(verified["clearance_m"] - target) > tolerance:
+                        try:
+                            _, verified = self._read_shelf_face(context)
+                            self._check_shelf_reference(context, verified)
+                        except RuntimeError as exc:
+                            if not _uncertain_shelf_face(exc):
+                                raise
+                            # Stay stopped and require a new stable window.
+                            stable_count, previous, stable_since = 0, None, None
+                            clearance_samples.clear()
+                            uncertain_since = time.monotonic()
+                            continue
+                        clearance_samples.append(verified["clearance_m"])
+                        verified_clearance = statistics.median(clearance_samples)
+                        if abs(verified_clearance - target) > tolerance:
                             stable_since = None
                             continue
-                        context.set("inventory_shelf_clearance_m", verified["clearance_m"])
-                        return {"clearance_m": verified["clearance_m"], "pose": self._fresh_map_pose()}
+                        context.set("inventory_shelf_clearance_m", verified_clearance)
+                        final_pose = self._fresh_map_pose()
+                        self._remember_shelf_face(context, verified, final_pose)
+                        return {"clearance_m": verified_clearance, "pose": final_pose}
                     continue
                 stable_since = None
                 if abs(error) / face["normal_x"] > max_travel - distance_travelled:
@@ -220,6 +313,7 @@ class ShelfMotionController:
                     raise RuntimeError("Shelf alignment enters a restricted navigation zone.")
                 command = Twist()
                 command.linear.x = direction * min(speed, max(0.01, abs(error) * 0.5))
+                last_command_speed = command.linear.x
                 publisher.publish(command)
             raise RuntimeError("Shelf alignment timed out.")
         finally:
@@ -235,14 +329,25 @@ class ShelfMotionController:
         if not after:
             raise RuntimeError("Robot pose unavailable after shelf alignment.")
         dx, dy = after["x"] - before["x"], after["y"] - before["y"]
-        shift_scan_path(context, dx, dy)
+        dx, dy = shift_scan_path(context, dx, dy)
         context.set("current_pose", after)
         return {**result, "shift_x": dx, "shift_y": dy}
 
     def _correct_scan_clearance(self, context: Any, target: dict, publish_stop: Any) -> bool:
         if not context.get("_inventory_alignment_active"):
             return False
-        _, face = self._read_shelf_face()
+        try:
+            _, face = self._read_shelf_face(context)
+            self._check_shelf_reference(context, face)
+        except RuntimeError as exc:
+            if not _uncertain_shelf_face(exc):
+                raise
+            publish_stop()
+            self.wait_stopped(context)
+            correction = self.align_and_shift_path(context)
+            target["x"] += correction["shift_x"]
+            target["y"] += correction["shift_y"]
+            return True
         target_gap, tolerance, _, _, _ = self._shelf_settings()
         if abs(face["clearance_m"] - target_gap) <= tolerance:
             return False
@@ -265,6 +370,8 @@ class ShelfMotionController:
         min_speed = float(self.settings.get("min_speed_mps", min(0.04, speed)))
         min_angular_speed = float(self.settings.get("min_angular_speed_radps", 0.08))
         lateral_tolerance = float(self.settings.get("lateral_tolerance_m", 0.04))
+        if target.get("_final_scan_endpoint"):
+            lateral_tolerance = float(self.settings.get("final_lateral_tolerance_m", 0.015))
         heading_tolerance = float(self.settings.get("heading_tolerance_rad", 0.15))
         if (not math.isfinite(speed) or not 0 < speed <= 0.5
                 or not math.isfinite(min_speed) or not 0 <= min_speed <= speed

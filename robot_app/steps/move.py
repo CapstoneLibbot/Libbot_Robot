@@ -67,17 +67,29 @@ class MoveStep(BaseStep):
             target = {"x": start["x"] + (end["x"] - start["x"]) * fraction,
                       "y": start["y"] + (end["y"] - start["y"]) * fraction,
                       "theta": start["theta"]}
+            is_final = index + 1 == segments
+            if is_final:
+                target["_final_scan_endpoint"] = True
             initial_pose = self.runtime_gateway._lookup_map_pose()
             if not initial_pose:
                 raise RuntimeError("Robot pose unavailable before inventory movement.")
-            self.shelf_motion.move_to(target, context)
-            self.shelf_motion.wait_stopped(context)
-            alignment = self.shelf_motion.align_and_shift_path(context)
-            target["x"] += alignment["shift_x"]
-            target["y"] += alignment["shift_y"]
-            actual_pose = self.runtime_gateway._lookup_map_pose()
-            if not actual_pose:
-                raise RuntimeError("Robot pose unavailable after inventory movement.")
+            for attempt in range(3 if is_final else 1):
+                self.shelf_motion.move_to(target, context)
+                self.shelf_motion.wait_stopped(context)
+                alignment = self.shelf_motion.align_and_shift_path(context)
+                target["x"] += alignment["shift_x"]
+                target["y"] += alignment["shift_y"]
+                actual_pose = self.runtime_gateway._lookup_map_pose()
+                if not actual_pose:
+                    raise RuntimeError("Robot pose unavailable after inventory movement.")
+                if not is_final:
+                    break
+                lateral_error = abs(((target["x"] - actual_pose["x"]) * (end["x"] - start["x"])
+                                     + (target["y"] - actual_pose["y"]) * (end["y"] - start["y"])) / length)
+                if lateral_error <= 0.02:
+                    break
+            else:
+                raise RuntimeError("Robot did not reach the final shelf endpoint within 2 cm.")
             context.set("inventory_scan_index", index + 1)
             context.set("inventory_scan_complete", index + 1 == segments)
             context.set("current_pose", actual_pose)
@@ -295,6 +307,7 @@ class MoveStep(BaseStep):
                 context.set("inventory_scan_start", start)
                 context.set("inventory_scan_end", end)
                 context.set("_inventory_alignment_active", False)
+                context.set("_inventory_shelf_reference", None)
                 context.set("inventory_scan_segments", segments)
                 context.set("inventory_scan_index", 0)
                 context.set("inventory_scan_complete", scan_complete)
