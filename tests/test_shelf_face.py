@@ -130,3 +130,11 @@ def test_locked_front_uses_matching_points_and_rejects_only_backing():
     assert detect_shelf_face(scan, pose, expected=expected)["clearance_m"] == pytest.approx(0.435, abs=0.005)
     with pytest.raises(ValueError, match="not visible"):
         detect_shelf_face(shelf_scan(distance=0.775, count=1081), pose, expected=expected)
+
+
+def test_recorded_history_shelf_uses_fragmented_front_not_recessed_surface():
+    samples = json.loads((Path(__file__).parent / "fixtures" / "history_shelf_lidar.json").read_text())
+    for sample in samples:
+        sample["ranges"] = [value if value is not None else math.inf for value in sample["ranges"]]
+        face = detect_shelf_face(SimpleNamespace(**sample), {"x": -0.1, "y": 0.0, "yaw": 0.0})
+        assert 0.28 <= face["clearance_m"] <= 0.36

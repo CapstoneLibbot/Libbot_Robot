@@ -9,6 +9,44 @@ from typing import Any
 FOOTPRINT = ((0.165, 0.1825), (0.165, -0.1825), (-0.165, -0.1825), (-0.165, 0.1825))
 
 
+def _fragmented_front(groups, footprint):
+    """Find a near, well-supported line spanning both sides of the robot."""
+    limit = max(abs(y) for _, y in footprint) + 0.12
+    points = [(x, y, index) for index, group in enumerate(groups) for x, y in group if abs(y) <= limit]
+    hypotheses = []
+    for degrees in range(-12, 13, 3):
+        angle = math.radians(degrees)
+        nx, ny = math.cos(angle), math.sin(angle)
+        projected = [(nx * x + ny * y, -ny * x + nx * y, index) for x, y, index in points]
+        for step in range(25, 91):
+            center = step * 0.01
+            matched = [(d, y, index) for d, y, index in projected if abs(d - center) <= 0.015]
+            if len(matched) < 30 or len({p[2] for p in matched}) < 3:
+                continue
+            left = {p[2] for p in matched if p[1] < -0.12}
+            right = {p[2] for p in matched if p[1] > 0.12}
+            if not left or not right or not any(a != b for a in left for b in right):
+                continue
+            span = max(p[1] for p in matched) - min(p[1] for p in matched)
+            if span < 0.25:
+                continue
+            distance = statistics.median(p[0] for p in matched)
+            clearance = distance - max(nx * x + ny * y for x, y in footprint)
+            if 0.10 <= clearance <= 0.75:
+                hypotheses.append((len(matched), {"normal_x": nx, "normal_y": ny,
+                                                   "line_distance_m": distance, "clearance_m": clearance,
+                                                   "length_m": span}))
+    if not hypotheses:
+        return None
+    nearest = min(face["line_distance_m"] for _, face in hypotheses)
+    front = [(score, face) for score, face in hypotheses if face["line_distance_m"] <= nearest + 0.04]
+    score, chosen = max(front, key=lambda item: item[0])
+    if any(count >= score * 0.8 and 0.06 < face["line_distance_m"] - chosen["line_distance_m"] < 0.12
+           for count, face in hypotheses):
+        raise ValueError("Multiple possible shelf faces")
+    return chosen
+
+
 def _front_post_face(groups, backing, footprint):
     """Fit the shelf front from short post returns bracketing its backing."""
     pieces = []
@@ -141,6 +179,9 @@ def detect_shelf_face(scan: Any, sensor_pose: dict, footprint=FOOTPRINT, expecte
                                "line_distance_m": distance, "length_m": length,
                                "min_y": min_y, "max_y": max_y})
     if not candidates:
+        fragmented = _fragmented_front(groups, footprint)
+        if fragmented is not None:
+            return fragmented
         raise ValueError("Shelf face is not visible with sufficient LiDAR points")
     # Separate parallel surfaces cannot safely be identified as this shelf.
     candidates.sort(key=lambda item: item["clearance_m"])
