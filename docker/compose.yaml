@@ -11,12 +11,19 @@ x-ros2-common: &ros2-common
     - ../code:/ros2_ws/code
     - ../maps:/ros2_ws/maps
     - ../logs:/ros2_ws/logs
+    - ../mqtt-ca.crt:/mqtt-certs/ca.crt:ro
     - /tmp/.X11-unix:/tmp/.X11-unix:rw
   environment:
     RMW_IMPLEMENTATION: rmw_fastrtps_cpp
     ROS_DOMAIN_ID: "7"
     ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
     LIBOT_BACKEND_URL: "${LIBOT_BACKEND_URL:-http://127.0.0.1:5205}"
+    LIBOT_MQTT_HOST: "${LIBOT_MQTT_HOST:-mqtt.example.com}"
+    LIBOT_MQTT_PORT: "${LIBOT_MQTT_PORT:-8883}"
+    LIBOT_MQTT_USERNAME: "${LIBOT_MQTT_USERNAME:-real}"
+    LIBOT_MQTT_PASSWORD: "${LIBOT_MQTT_PASSWORD:-}"
+    LIBOT_MQTT_TLS: "${LIBOT_MQTT_TLS:-true}"
+    LIBOT_MQTT_CA_CERT: "${LIBOT_MQTT_CA_CERT:-/mqtt-certs/ca.crt}"
     LIBOT_PATROL_STATIC_MARGIN_M: "${LIBOT_PATROL_STATIC_MARGIN_M:-0.15}"
     DISPLAY: "${DISPLAY:-:0}"
     QT_X11_NO_MITSHM: "1"
@@ -39,7 +46,6 @@ services:
     container_name: libot_ros2_simulation
     network_mode: bridge
     ports:
-      - "9001:9001"
       - "8765:8765"
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -48,7 +54,8 @@ services:
       ROS_DOMAIN_ID: "7"
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
       LIBOT_RUNTIME_ID: sim
-      LIBOT_TCP_PORT: "9001"
+      LIBOT_MQTT_USERNAME: "${LIBOT_MQTT_SIM_USERNAME:-sim}"
+      LIBOT_MQTT_PASSWORD: "${LIBOT_MQTT_SIM_PASSWORD:-}"
       LIBOT_SIM_WORLD: library
       LIBOT_BACKEND_URL: "${LIBOT_BACKEND_URL:-http://host.docker.internal:5205}"
       DISPLAY: "${DISPLAY:-:0}"

@@ -25,6 +25,7 @@ class ProcessDataStep(BaseStep):
         self.payload = self.config.get("payload", {})
         self.backend_base_url = self.config.get("backend_base_url")
         self.timeout_sec = float(self.config.get("timeout_sec", 10))
+        self.mqtt_transport = self.config.get("_mqtt_transport")
 
     def execute(self, context: RobotContext) -> Any:
         payload = self.resolve(context, self.payload)
@@ -262,6 +263,7 @@ class ProcessDataStep(BaseStep):
 
         uploader = PatrolEvidenceUploader(
             base_url, job_id, runtime_id, execution_id, timeout_sec=self.timeout_sec,
+            media_token_provider=(self.mqtt_transport.media_access_token if self.mqtt_transport is not None else None),
         )
         upload = uploader.upload_and_record(
             evidence_id=evidence_id,
@@ -284,6 +286,8 @@ class ProcessDataStep(BaseStep):
         }
 
     def _json_request(self, url: str, method: str = "GET", body: Any = None) -> Any:
+        if self.mqtt_transport is not None:
+            return self.mqtt_transport.request_http(method, url, body, timeout=self.timeout_sec)
         payload = None if body is None else json.dumps(body).encode("utf-8")
         http_request = request.Request(url, data=payload, method=method)
         http_request.add_header("Accept", "application/json")

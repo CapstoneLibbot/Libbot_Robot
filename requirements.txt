@@ -1,6 +1,5 @@
-# Python dependencies for libot_pi
-# This scaffold uses the Python standard library by default.
-# Add project-specific integrations here when they are required.
+# Python dependencies for libot_pi, including runtime MQTT and camera inference.
 
 inference-sdk>=1.8.6,<2
 pycocotools>=2.0.7
+paho-mqtt>=2.1,<3

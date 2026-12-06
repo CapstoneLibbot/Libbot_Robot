@@ -21,6 +21,7 @@ class InventoryDetectionReporter:
         shelf_id: str,
         shelf_code: str,
         threshold: float = 0.70,
+        mqtt_transport: Any = None,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.backend_base_url = backend_base_url.rstrip("/")
@@ -29,6 +30,7 @@ class InventoryDetectionReporter:
         self.shelf_id = shelf_id
         self.shelf_code = shelf_code
         self.threshold = threshold
+        self.mqtt_transport = mqtt_transport
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._finish_lock = threading.Lock()
@@ -145,6 +147,14 @@ class InventoryDetectionReporter:
                 self._stop.wait(0.5)
 
     def _post(self, route: str, payload: Dict[str, Any]) -> None:
+        if route == "inventory/visual-checks" and self.mqtt_transport is not None:
+            self.mqtt_transport.request_http(
+                "POST",
+                f"{self.backend_base_url}/api/workflow-data/{route}",
+                payload,
+                timeout=12.0,
+            )
+            return
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         req = request.Request(
             f"{self.backend_base_url}/api/workflow-data/{route}",
@@ -152,6 +162,8 @@ class InventoryDetectionReporter:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        if self.mqtt_transport is not None:
+            req.add_header("Authorization", f"Bearer {self.mqtt_transport.media_access_token()}")
         with request.urlopen(req, timeout=12.0) as response:
             if not 200 <= response.status < 300:
                 raise RuntimeError(f"Inventory evidence API returned HTTP {response.status}.")

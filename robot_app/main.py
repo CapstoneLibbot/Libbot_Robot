@@ -5,8 +5,8 @@ import os
 import time
 from pathlib import Path
 
-from core.tcp_server import TCPServer
 from core.workflow_engine import WorkflowEngine
+from core.mqtt_transport import RobotMqttTransport
 from runtime_gateway import RobotRuntimeGateway
 
 ROOT = Path(__file__).resolve().parent
@@ -21,22 +21,21 @@ def load_settings() -> dict:
 def main() -> None:
     settings = load_settings()
 
-    tcp_settings = settings.get("tcp", {})
-    if os.getenv("LIBOT_TCP_PORT"):
-        tcp_settings["port"] = int(os.environ["LIBOT_TCP_PORT"])
-    server = TCPServer(tcp_settings)
-    runtime_gateway = RobotRuntimeGateway(settings)
-    workflow = WorkflowEngine(settings, server, runtime_gateway)
+    runtime_id = str(os.getenv("LIBOT_RUNTIME_ID") or settings.get("runtime", {}).get("id", "real")).lower()
+    mqtt_transport = RobotMqttTransport(settings, runtime_id)
+
+    runtime_gateway = RobotRuntimeGateway(settings, mqtt_transport=mqtt_transport)
+    workflow = WorkflowEngine(settings, runtime_gateway, mqtt_transport=mqtt_transport)
 
     def handle_request(payload: object) -> object:
         runtime_response = runtime_gateway.handle_request(payload)
         return runtime_response if runtime_response is not None else workflow.handle_request(payload)
 
-    server.set_request_handler(handle_request)
+    mqtt_transport.set_command_handler(handle_request)
 
     workflow.load_default_workflow()
     try:
-        server.start_in_background()
+        mqtt_transport.start()
         runtime_gateway.start()
         while True:
             time.sleep(1.0)
@@ -44,7 +43,7 @@ def main() -> None:
         pass
     finally:
         runtime_gateway.stop()
-        server.stop()
+        mqtt_transport.stop()
 
 
 if __name__ == "__main__":

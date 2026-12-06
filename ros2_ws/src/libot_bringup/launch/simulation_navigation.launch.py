@@ -115,7 +115,7 @@ def generate_launch_description():
         )]),
         ExecuteProcess(
             cmd=["python3", "/ros2_ws/robot_app/main.py"],
-            additional_env={"LIBOT_RUNTIME_ID": "sim", "LIBOT_TCP_PORT": "9001", "LIBOT_BACKEND_URL": LaunchConfiguration("backend_url")},
+            additional_env={"LIBOT_RUNTIME_ID": "sim", "LIBOT_BACKEND_URL": LaunchConfiguration("backend_url")},
             output="screen",
         ),
     ])

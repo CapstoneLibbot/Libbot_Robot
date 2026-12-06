@@ -35,6 +35,8 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+RUN pip3 install --break-system-packages --no-cache-dir 'paho-mqtt>=2.1,<3'
+
 WORKDIR /ros2_ws
 
 RUN mkdir -p /ros2_ws/src
