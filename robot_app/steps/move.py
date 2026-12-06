@@ -376,6 +376,8 @@ class MoveStep(BaseStep):
                     on_blocked=self.navigation.stop,
                     incident_latch=incident_latch,
                     deadline=patrol_deadline,
+                    media_token_provider=(self.config.get("_mqtt_transport").media_access_token
+                                          if self.config.get("_mqtt_transport") is not None else None),
                 )
                 patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
                 self._patrol_obstacle_monitor = patrol_obstacle_monitor

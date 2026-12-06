@@ -13,11 +13,11 @@ Cần phân biệt phần đã triển khai với phần mới là khung mẫu h
 
 ### Ứng dụng Python
 
-Điểm bắt đầu là `robot_app/main.py`. Chương trình đọc `robot_app/config/settings.json`, khởi tạo `TCPServer` và `WorkflowEngine`, nạp workflow cấu hình sẵn, chạy TCP server trên thread nền rồi thực thi danh sách step.
+Điểm bắt đầu là `robot_app/main.py`. Chương trình đọc `robot_app/config/settings.json`, khởi tạo `RobotMqttTransport` cùng `WorkflowEngine`, nạp workflow cấu hình sẵn và chạy ROS runtime.
 
 `WorkflowEngine` trong `robot_app/core/workflow_engine.py` ánh xạ tên loại step sang lớp tương ứng và chạy tuần tự. `RobotContext` trong `robot_app/core/context.py` giữ `variables`, `step_results` và `metadata` để trao đổi dữ liệu giữa các bước.
 
-`TCPServer` trong `robot_app/core/tcp_server.py` mặc định lắng nghe `0.0.0.0:9000`. Hiện nó nhận chuỗi, in nội dung và phản hồi `ACK`; chưa phân tích JSON thành workflow hay điều khiển robot. `settings.json` đang có `workflow.steps` rỗng nên ứng dụng hiện chạy không có step nào.
+`RobotMqttTransport` trong `robot_app/core/mqtt_transport.py` kết nối broker bằng TLS và thông tin xác thực theo runtime (`real` hoặc `sim`). MQTT chuyển lệnh JSON, telemetry, map, workflow callback và RPC có operation allowlist. Ảnh camera và evidence tiếp tục tải qua HTTP.
 
 ### ROS 2, STM32 và SLAM
 
@@ -34,11 +34,11 @@ STM32 ↔ stm32_bridge → /odom ──────┘
 
 ## 2. Các file cần hiểu
 
-- `robot_app/main.py` — điểm vào ứng dụng Python, đọc cấu hình và khởi chạy server/workflow.
-- `robot_app/config/settings.json` — cấu hình TCP, thiết bị và danh sách workflow; danh sách steps hiện rỗng.
+- `robot_app/main.py` — điểm vào ứng dụng Python, khởi tạo MQTT và chạy workflow.
+- `robot_app/config/settings.json` — cấu hình runtime, MQTT, thiết bị và danh sách workflow.
+- `robot_app/core/mqtt_transport.py` — kết nối MQTT, command reply, telemetry/map và operation RPC.
 - `robot_app/core/workflow_engine.py` — đăng ký loại step và chạy step tuần tự.
 - `robot_app/core/context.py` — vùng dữ liệu dùng chung giữa các step.
-- `robot_app/core/tcp_server.py` — socket TCP; hiện mới nhận chuỗi và trả `ACK`.
 - `robot_app/steps/base_step.py` — giao diện `execute(context)` chung cho các bước.
 - `robot_app/steps/move.py` — giải quyết đích từ cấu hình/context, tạo kết quả MOVE và cập nhật trạng thái.
 - `robot_app/steps/scan.py`, `process_data.py`, `evaluate.py` — bước quét, xử lý dữ liệu, đánh giá điều kiện; hiện chủ yếu là logic mẫu.
@@ -90,7 +90,7 @@ Trình bày vai trò dự kiến của ứng dụng workflow và ROS 2 trên Pi,
 
 ### 2. Luồng lệnh điều khiển từ ROS đến động cơ đi thế nào?
 
-Theo code ROS: `/cmd_vel` → callback `stm32_bridge` → gói UART `VEL,...` → firmware STM32. TCP server Python hiện chưa biến thông điệp backend thành goal điều hướng.
+Lệnh workflow đến Python qua MQTT, sau đó runtime gateway xử lý goal Nav2 hoặc điều khiển thủ công. Theo code ROS: `/cmd_vel` → callback `stm32_bridge` → gói UART `VEL,...` → firmware STM32.
 
 ### 3. Robot tạo bản đồ bằng cách nào?
 
@@ -114,7 +114,7 @@ Mỗi step cùng giao diện `execute(context)`, được đăng ký trong `STEP
 
 ### 8. Backend gửi JSON workflow thì robot làm gì?
 
-Theo code hiện có, TCP server chỉ in chuỗi nhận được và trả `ACK`; chưa parse JSON hay nạp workflow động.
+Robot nhận command JSON qua MQTT, chuyển đến runtime gateway hoặc workflow engine, rồi gửi command reply kèm correlation ID. Workflow data callbacks đi theo các operation MQTT đã định nghĩa; dữ liệu ảnh vẫn dùng HTTP.
 
 ### 9. Làm sao xác nhận MOVE thành công?
 
@@ -130,7 +130,7 @@ Bridge có timeout encoder để đưa vận tốc odometry về 0 và watchdog 
 
 ### 12. Hạn chế và hướng phát triển tiếp theo?
 
-Nối TCP với workflow JSON; tích hợp MOVE với Nav2; hoàn thiện barcode, UI và speaker; bổ sung navigation; hiệu chuẩn odometry/URDF; thêm kiểm thử tích hợp và cơ chế an toàn.
+Hoàn thiện operation MQTT với workflow JSON; tích hợp MOVE với Nav2; hoàn thiện barcode, UI và speaker; bổ sung navigation; hiệu chuẩn odometry/URDF; thêm kiểm thử tích hợp và cơ chế an toàn.
 
 ## 6. Câu chốt nên nhớ
 

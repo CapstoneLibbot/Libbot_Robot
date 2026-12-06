@@ -55,7 +55,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "start_workflow_app",
             default_value="true",
-            description="Start the Python workflow TCP server for backend commands",
+            description="Start the Python workflow app with MQTT for backend commands",
         ),
         DeclareLaunchArgument(
             "robot_app_path",
@@ -70,7 +70,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "foxglove_port",
             default_value="8765",
-            description="TCP port used by Foxglove Studio on the robot network",
+            description="Network port used by Foxglove Studio on the robot network",
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(description_launch),

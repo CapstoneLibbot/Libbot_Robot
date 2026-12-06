@@ -115,7 +115,7 @@ def test_sim_search_uses_the_separate_fixture_endpoint(monkeypatch):
 
 
 def test_workflow_validation_rejects_unknown_transition_targets():
-    engine = WorkflowEngine({"runtime": {"id": "sim"}}, object())
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
 
     error = engine._validate_steps([
         {"id": "scan", "type": "SCAN", "transitions": {"on_success": "missing"}},
@@ -127,7 +127,7 @@ def test_workflow_validation_rejects_unknown_transition_targets():
 
 def test_execution_publishes_waiting_step_type_and_completes(monkeypatch):
     monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
-    engine = WorkflowEngine({"runtime": {"id": "sim"}}, object())
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
     published = []
     engine._publish_execution = lambda execution_id, status, result=None, error=None: published.append({
         "executionId": execution_id,
@@ -188,7 +188,7 @@ def test_execution_publishes_waiting_step_type_and_completes(monkeypatch):
 
 def test_cancel_interrupts_wait_and_reports_cancelled(monkeypatch):
     monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
-    engine = WorkflowEngine({"runtime": {"id": "sim"}}, object())
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
     engine._publish_execution = lambda *_args, **_kwargs: None
     response = engine.handle_request({
         "command": "start_workflow",

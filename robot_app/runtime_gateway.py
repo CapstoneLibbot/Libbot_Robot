@@ -87,7 +87,7 @@ class RobotRuntimeGateway:
         "velocity_smoother",
     )
 
-    def __init__(self, settings: Optional[Dict[str, Any]] = None):
+    def __init__(self, settings: Optional[Dict[str, Any]] = None, mqtt_transport: Any = None):
         config = settings or {}
         runtime = config.get("runtime", {})
         self.runtime_id = str(
@@ -100,6 +100,7 @@ class RobotRuntimeGateway:
             "LIBOT_BACKEND_URL",
             runtime.get("backend_url", "http://127.0.0.1:5205"),
         ).rstrip("/")
+        self.mqtt_transport = mqtt_transport
         self.maps_dir = Path(os.getenv("LIBOT_MAPS_DIR", "/ros2_ws/maps")).resolve()
         self.telemetry_hz = max(1.0, min(float(runtime.get("telemetry_hz", 5.0)), 10.0))
         self.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
@@ -816,8 +817,9 @@ class RobotRuntimeGateway:
                 while self._running and time.monotonic() < deadline:
                     time.sleep(0.1)
 
-    @staticmethod
-    def _get_backend_json(url: str) -> Any:
+    def _get_backend_json(self, url: str) -> Any:
+        if self.mqtt_transport is not None:
+            return self.mqtt_transport.request_http("GET", url, timeout=10.0)
         req = request.Request(url, headers={"Accept": "application/json"})
         with request.urlopen(req, timeout=10.0) as response:
             body = response.read().decode("utf-8").strip()
@@ -2826,12 +2828,12 @@ class RobotRuntimeGateway:
             "originYaw": grid["origin_yaw"],
             "data": grid["data"],
         }
-        req = request.Request(
-            f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/map",
-            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
+        if self.mqtt_transport is not None:
+            self.mqtt_transport.publish_map(payload)
+            return
+        req = request.Request(f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/map",
+                              data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                              method="POST", headers={"Content-Type": "application/json"})
         try:
             with request.urlopen(req, timeout=10.0) as response:
                 response.read()
@@ -2957,15 +2959,18 @@ class RobotRuntimeGateway:
             }
             if report_battery:
                 payload["battery"] = battery
-        body = json.dumps(payload).encode("utf-8")
-        req = request.Request(
-            f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/telemetry",
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with request.urlopen(req, timeout=2.0):
-            pass
+        if self.mqtt_transport is not None:
+            self.mqtt_transport.publish_telemetry(payload)
+        else:
+            body = json.dumps(payload).encode("utf-8")
+            req = request.Request(
+                f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/telemetry",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with request.urlopen(req, timeout=2.0):
+                pass
         if report_battery:
             self._last_battery_report_monotonic = now
             self._last_reported_battery_valid = battery is not None

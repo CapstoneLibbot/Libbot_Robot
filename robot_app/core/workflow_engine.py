@@ -40,10 +40,10 @@ class WorkflowEngine:
         "END": EndStep,
     }
 
-    def __init__(self, settings: Dict[str, Any], tcp_server: Any, runtime_gateway: Any = None):
+    def __init__(self, settings: Dict[str, Any], runtime_gateway: Any = None, mqtt_transport: Any = None):
         self.settings = settings
-        self.tcp_server = tcp_server
         self.runtime_gateway = runtime_gateway
+        self.mqtt_transport = mqtt_transport
         self.context = RobotContext()
         self.steps: List[BaseStep] = []
         self.lock = threading.RLock()
@@ -66,6 +66,8 @@ class WorkflowEngine:
             enriched_step["_zone_action_checker"] = self.runtime_gateway.navigation_zone_blocking_action
             enriched_step["_runtime_gateway"] = self.runtime_gateway
         enriched_step["_event_callback"] = self._submit_touch_event
+        if self.mqtt_transport is not None:
+            enriched_step["_mqtt_transport"] = self.mqtt_transport
         step_type = str(enriched_step.get("type", "")).upper()
         step_class = self.STEP_TYPES.get(step_type)
         if step_class is None:
@@ -655,7 +657,7 @@ class WorkflowEngine:
             return
         if error is None:
             error = execution.get("last_error")
-        body = json.dumps({
+        body = {
             "executionId": execution_id,
             "runtimeId": execution.get("runtime_id") or self.context.get("runtime_id"),
             "status": status,
@@ -668,10 +670,16 @@ class WorkflowEngine:
             "expectedBookId": execution.get("assigned_book_id"),
             "result": result,
             "error": error,
-        }).encode("utf-8")
+        }
+        if self.mqtt_transport is not None:
+            try:
+                self.mqtt_transport.publish_event("job.execution.state", {"jobId": job_id, **body}, timeout=5.0)
+            except Exception as exc:
+                self.context.update_metadata(execution_callback_error=str(exc))
+            return
         callback = request.Request(
             f"{base_url}/api/jobs/{job_id}/execution/events/state",
-            data=body,
+            data=json.dumps(body).encode("utf-8"),
             method="POST",
             headers={"Content-Type": "application/json"},
         )
@@ -687,15 +695,24 @@ class WorkflowEngine:
         ).strip().rstrip("/")
         if not base_url or not job_id:
             return False
-        body = json.dumps({
+        body = {
             "status": "CANCELLED" if result.get("status") == "cancelled" else "SUCCEEDED" if result.get("status") == "ok" else "FAILED",
             "executionId": execution_id,
             "message": result.get("error") or result.get("failed_step")
                 or (result.get("return_to_wait_point") or {}).get("message"),
-        }).encode("utf-8")
+        }
+        if self.mqtt_transport is not None:
+            try:
+                self.mqtt_transport.publish_event(
+                    "job.execution.completed", {"jobId": job_id, **body}, timeout=10.0,
+                )
+                return True
+            except Exception as exc:
+                self.context.update_metadata(completion_callback_error=str(exc))
+                return False
         callback = request.Request(
             f"{base_url}/api/jobs/{job_id}/execution/completed",
-            data=body,
+            data=json.dumps(body).encode("utf-8"),
             method="POST",
             headers={"Content-Type": "application/json"},
         )

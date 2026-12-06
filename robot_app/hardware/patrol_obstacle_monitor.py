@@ -32,10 +32,12 @@ class PatrolObstacleMonitor:
         on_blocked: Optional[Callable[[], bool]] = None,
         incident_latch: Optional[dict] = None,
         deadline: Optional[float] = None,
+        media_token_provider: Optional[Callable[[], str]] = None,
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
             backend_base_url, job_id, runtime_id, execution_id, timeout_sec=55.0,
+            media_token_provider=media_token_provider,
         )
         self.job_id = job_id
         self.path_id = path_id

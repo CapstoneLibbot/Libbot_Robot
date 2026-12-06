@@ -113,6 +113,7 @@ class ScanStep(BaseStep):
             shelf_id=shelf_id,
             shelf_code=str(shelf.get("shelf_code") or shelf.get("shelf_name") or shelf_id),
             threshold=threshold,
+            mqtt_transport=self.config.get("_mqtt_transport"),
         )
         context.set("_inventory_detection_reporter", reporter)
         reporter.start()
