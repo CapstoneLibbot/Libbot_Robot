@@ -15,7 +15,6 @@ class FlowOneEngineTests(unittest.TestCase):
     def setUp(self):
         self.engine = WorkflowEngine(
             {"hardware": {"motion_safety": {"method": "disabled"}}},
-            None,
         )
 
     def test_output_mapping_and_evaluate_transition(self):

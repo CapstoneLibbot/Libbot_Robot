@@ -70,7 +70,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "foxglove_port",
             default_value="8765",
-            description="TCP port used by Foxglove Studio on the robot network",
+            description="Network port used by Foxglove Studio on the robot network",
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(description_launch),

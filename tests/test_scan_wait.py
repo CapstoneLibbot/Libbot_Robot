@@ -2,7 +2,6 @@ import threading
 import time
 
 from core.context import RobotContext
-from core.tcp_server import TCPServer
 from core.workflow_engine import WorkflowEngine
 from steps.scan import ScanStep
 from steps.wait import WaitStep
@@ -64,26 +63,6 @@ def test_wait_step_waits_for_context_without_motion_stop():
     assert context.get("last_wait_result")["status"] == "waited"
 
 
-def test_tcp_server_processes_json_with_workflow_handler():
-    settings = {
-        "hardware": {
-            "scanner": {"device": "camera", "timeout_sec": 0},
-            "motion_safety": {"method": "disabled"},
-        },
-        "workflow": {"steps": []},
-    }
-    engine = WorkflowEngine(settings, None)
-    server = TCPServer(request_handler=engine.handle_request)
-
-    response = server.process_message(
-        '{"command":"run_step","step":{"type":"SCAN","mock_value":"BOOK-999"}}'
-    )
-
-    assert response["status"] == "ok"
-    assert response["result"]["type"] == "SCAN"
-    assert response["result"]["value"] == "BOOK-999"
-
-
 def test_workflow_handler_can_set_context_and_run_wait():
     settings = {
         "hardware": {
@@ -91,7 +70,7 @@ def test_workflow_handler_can_set_context_and_run_wait():
         },
         "workflow": {"steps": []},
     }
-    engine = WorkflowEngine(settings, None)
+    engine = WorkflowEngine(settings)
 
     set_response = engine.handle_request({
         "command": "set_context",
