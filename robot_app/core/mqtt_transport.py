@@ -92,6 +92,11 @@ class RobotMqttTransport:
     def publish_map(self, occupancy_grid: Dict[str, Any]) -> None:
         self.publish_json(self._topic("robot/map"), self._envelope("map", occupancy_grid), qos=1)
 
+    def publish_camera_frame(self, jpeg_bytes: bytes) -> None:
+        if not self._ready.is_set() or not jpeg_bytes:
+            return
+        self._client.publish(self._topic("robot/camera"), jpeg_bytes, qos=0, retain=False)
+
     def request_operation(self, operation: str, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
         return self._request(operation, payload, timeout, "robot/rpc-request")
 
