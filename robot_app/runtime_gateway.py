@@ -517,7 +517,53 @@ class RobotRuntimeGateway:
                 )
                 self._resume_navigation_after_manual_stop = bool(self._navigation_map_path)
             return {"status": "accepted", "navigation_active": False}
+        if command == "start_camera_stream":
+            return self._start_camera_stream(payload)
+        if command == "stop_camera_stream":
+            return self._stop_camera_stream()
         return None
+
+    def _start_camera_stream(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.mqtt_transport is None:
+            return self._failure("MQTT transport is not configured.")
+        fps = max(1, min(int(payload.get("fps", 10)), 15))
+        stop_ev = getattr(self, "_camera_stream_stop", None)
+        if stop_ev is not None and not stop_ev.is_set():
+            return {"status": "accepted", "streaming": True}
+        self._camera_stream_stop = threading.Event()
+        threading.Thread(
+            target=self._camera_stream_worker,
+            args=(self._camera_stream_stop, fps),
+            daemon=True,
+        ).start()
+        return {"status": "accepted", "streaming": True, "fps": fps}
+
+    def _stop_camera_stream(self) -> Dict[str, Any]:
+        stop_ev = getattr(self, "_camera_stream_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        return {"status": "accepted", "streaming": False}
+
+    def _camera_stream_worker(self, stop_ev: threading.Event, fps: int) -> None:
+        port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
+        token = os.getenv("LIBOT_CAMERA_STREAM_TOKEN", "").strip()
+        url = f"http://127.0.0.1:{port}/snapshot.jpg"
+        interval = 1.0 / fps
+        while not stop_ev.is_set():
+            started = time.monotonic()
+            try:
+                req = request.Request(url, method="GET")
+                if token:
+                    req.add_header("Authorization", f"Bearer {token}")
+                with request.urlopen(req, timeout=2.0) as resp:
+                    jpeg = resp.read()
+                if jpeg and self.mqtt_transport is not None:
+                    self.mqtt_transport.publish_camera_frame(jpeg)
+            except Exception:
+                time.sleep(0.5)
+            elapsed = time.monotonic() - started
+            if elapsed < interval:
+                stop_ev.wait(interval - elapsed)
 
     def _set_simulation_speed(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.use_sim_time:
