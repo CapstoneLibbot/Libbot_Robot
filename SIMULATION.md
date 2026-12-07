@@ -68,7 +68,7 @@ docker compose -f docker/compose.yaml --profile simulation up -d --build
 
 On the FE, open `/maps/1` for the 3D layout preview. To watch a workflow, open `/tasks` and select a job in **Robot jobs**. A job remains queued until **Run** is pressed. Failed or cancelled jobs can be explicitly retried with **Run again**. The monitor keeps workflow steps on the left and the map on the right; use **Gazebo 3D** and **2D map** to switch views. Both show the robot at its current telemetry pose, refreshed every 250 ms, with the reading-room and toilet labels; the workflow panel highlights active, completed, and failed steps. For a SIM job, the controls at the upper right set Gazebo to x1, x2, x3, or x4. They speed up Gazebo time, Nav2 movement, and duration/context WAIT step deadlines in SIM. User-input waits keep real time. The controls do not alter the physical robot. Actual acceleration may be limited by host CPU capacity. The frontend uses `http://localhost:5205` by default; set `VITE_API_BASE_URL` if the backend is hosted elsewhere.
 
-The simulation publishes its command gateway on host port `9001` and reaches the API through `host.docker.internal`, which works on Docker Desktop and Linux with the Compose `host-gateway` mapping.
+The simulation connects to the backend through the MQTT broker. It reaches the API through `host.docker.internal` for HTTP media transfers, which works on Docker Desktop and Linux with the Compose `host-gateway` mapping.
 
 Gazebo simulation and the hardware profile both use AMCL to publish `map -> odom`. In simulation, AMCL starts from the configured spawn pose and corrects it using LiDAR scans. `/gazebo/ground_truth_pose` is a read-only comparison display; Nav2 does not consume it.
 

@@ -4,7 +4,7 @@ import base64
 import json
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 
 class PatrolEvidenceUploader:
@@ -17,12 +17,14 @@ class PatrolEvidenceUploader:
         runtime_id: str,
         execution_id: str,
         timeout_sec: float = 12.0,
+        media_token_provider: Optional[Callable[[], str]] = None,
     ):
         self.backend_base_url = backend_base_url.rstrip("/")
         self.job_id = job_id
         self.runtime_id = runtime_id
         self.execution_id = execution_id
         self.timeout_sec = max(float(timeout_sec), 1.0)
+        self.media_token_provider = media_token_provider
 
     def upload_and_record(
         self,
@@ -91,6 +93,8 @@ class PatrolEvidenceUploader:
         req.add_header("Accept", "application/json")
         if encoded is not None:
             req.add_header("Content-Type", "application/json")
+        if self.media_token_provider is not None:
+            req.add_header("Authorization", f"Bearer {self.media_token_provider()}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as response:
                 return json.loads(response.read().decode("utf-8"))

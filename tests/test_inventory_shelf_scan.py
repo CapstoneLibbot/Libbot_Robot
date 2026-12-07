@@ -113,7 +113,7 @@ def inventory_workflow():
 
 def run_inventory(monkeypatch, distance, scans, blocked=False):
     gateway = Gateway()
-    engine = WorkflowEngine({"runtime": {"backend_url": "http://backend"}}, None, gateway)
+    engine = WorkflowEngine({"runtime": {"backend_url": "http://backend"}}, gateway)
     start = {"endpoint_id": "a", "x": 0.0, "y": 0.0, "theta": 0.0, "map_id": "map-1"}
     end = {"endpoint_id": "b", "x": 0.0, "y": distance, "theta": 0.0, "map_id": "map-1"}
     engine.context.update_variables({"runtime_id": "sim", "scan_queue": scans,
@@ -209,7 +209,7 @@ def test_scan_does_not_move_robot():
 
 def test_multiple_shelves_clear_previous_scan_and_generate_report(monkeypatch):
     gateway = Gateway()
-    engine = WorkflowEngine({"runtime": {"backend_url": "http://backend"}}, None, gateway)
+    engine = WorkflowEngine({"runtime": {"backend_url": "http://backend"}}, gateway)
     def shelf_data(name, y):
         return {"shelf_id": name,
             "start_endpoint": {"endpoint_id": name + "1", "x": 0.0, "y": y, "theta": 0.0, "map_id": "map-1"},
