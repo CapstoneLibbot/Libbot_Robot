@@ -307,6 +307,13 @@ class RobotMqttTransport:
             "payload": payload,
         }
 
+    def _status_payload(self, status: str) -> str:
+        return json.dumps(
+            {"status": status, "runtimeId": self.runtime_id},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
     def _topic(self, suffix: str) -> str:
         return f"{self.ROOT}/{self.runtime_id}/{suffix}"
 
