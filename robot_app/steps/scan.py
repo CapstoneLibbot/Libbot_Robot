@@ -369,7 +369,17 @@ class ScanStep(BaseStep):
             if settle_sec > 0:
                 time.sleep(settle_sec)
 
-            inspection = self._inspect_live_frame()
+            shelf_code = str(shelf.get("shelf_code") or shelf.get("shelf_name") or shelf.get("shelf_id") or "shelf")
+            dataset_dir = str(
+                self.config.get("dataset_dir")
+                or os.getenv("LIBOT_DATASET_DIR")
+                or "/home/admin/Libbot/dataset_books"
+            )
+            save_dataset = bool(self.config.get("save_dataset_photos", True))
+            inspection = self._inspect_live_frame(
+                save_raw_dir=dataset_dir if save_dataset else None,
+                file_prefix=f"{shelf_code}_seg{seg_idx + 1}",
+            )
             if inspection.get("status") != "ok":
                 continue
 
@@ -436,7 +446,11 @@ class ScanStep(BaseStep):
         context.set("last_scan", result)
         return result
 
-    def _inspect_live_frame(self) -> Dict[str, Any]:
+    def _inspect_live_frame(
+        self,
+        save_raw_dir: Optional[str] = None,
+        file_prefix: str = "shelf",
+    ) -> Dict[str, Any]:
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
         parsed = urlparse(device)
         host = parsed.hostname or "127.0.0.1"
@@ -444,7 +458,11 @@ class ScanStep(BaseStep):
         try:
             with socket.create_connection((host, port), timeout=5.0) as conn:
                 conn.settimeout(12.0)
-                conn.sendall(b'{"command": "inspect_shelf", "with_overlay": true}\n')
+                req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": True}
+                if save_raw_dir:
+                    req_payload["save_raw_dir"] = save_raw_dir
+                    req_payload["file_prefix"] = file_prefix
+                conn.sendall(json.dumps(req_payload).encode("utf-8") + b"\n")
                 chunks: list[bytes] = []
                 while True:
                     chunk = conn.recv(65536)

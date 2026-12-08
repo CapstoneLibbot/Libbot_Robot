@@ -178,8 +178,27 @@ class CameraFrames:
         sequence, _, jpeg = self.wait_for_frame(timeout=5.0)
         return {"status": "captured", "sequence": sequence, "image_base64": base64.b64encode(jpeg).decode("ascii")}
 
-    def inspect_shelf(self, with_overlay: bool = False) -> dict[str, Any]:
-        sequence, frame, _ = self.wait_for_frame(timeout=5.0)
+    def inspect_shelf(
+        self,
+        with_overlay: bool = False,
+        save_raw_dir: str | None = None,
+        file_prefix: str = "shelf",
+    ) -> dict[str, Any]:
+        sequence, frame, raw_jpeg = self.wait_for_frame(timeout=5.0)
+        saved_path: str | None = None
+        if save_raw_dir:
+            try:
+                from pathlib import Path
+                target_dir = Path(save_raw_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                safe_prefix = "".join(c if c.isalnum() or c in "-_" else "_" for c in file_prefix)[:40] or "shelf"
+                out_file = target_dir / f"{safe_prefix}_{stamp}_f{sequence}.jpg"
+                out_file.write_bytes(raw_jpeg)
+                saved_path = str(out_file)
+            except Exception:
+                saved_path = None
+
         analysis = analyze_shelf_frame(frame)
         result: dict[str, Any] = {
             "status": "ok",
@@ -188,6 +207,8 @@ class CameraFrames:
             "books": analysis["books"],
             "summary": analysis["summary"],
         }
+        if saved_path:
+            result["saved_raw_path"] = saved_path
         if with_overlay:
             overlay = draw_debug_overlay(frame, analysis)
             buf = io.BytesIO()
@@ -433,7 +454,11 @@ class ScannerRequestHandler(StreamRequestHandler):
             elif payload.get("command") == "capture":
                 response = camera.capture()
             elif payload.get("command") == "inspect_shelf":
-                result = camera.inspect_shelf(with_overlay=bool(payload.get("with_overlay", True)))
+                result = camera.inspect_shelf(
+                    with_overlay=bool(payload.get("with_overlay", True)),
+                    save_raw_dir=str(payload["save_raw_dir"]) if payload.get("save_raw_dir") else None,
+                    file_prefix=str(payload.get("file_prefix") or "shelf"),
+                )
                 overlay_jpeg = result.pop("overlay_jpeg", None)
                 if overlay_jpeg is not None:
                     result["image_base64"] = base64.b64encode(overlay_jpeg).decode("ascii")
