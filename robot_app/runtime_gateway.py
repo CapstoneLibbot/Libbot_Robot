@@ -1241,9 +1241,13 @@ class RobotRuntimeGateway:
                 "speed_costmap_filter_info_server",
             )
             filters_ready = False
+            ready_filters: set[str] = set()
             while time.monotonic() < startup_deadline and self._navigation_process.poll() is None:
-                filters_ready = all(self._lifecycle_state(name, 0.15) == 3 for name in filter_nodes)
-                if filters_ready:
+                for name in filter_nodes:
+                    if name not in ready_filters and self._lifecycle_state(name, 0.6) == 3:
+                        ready_filters.add(name)
+                if len(ready_filters) == len(filter_nodes):
+                    filters_ready = True
                     break
                 time.sleep(0.2)
             if not filters_ready:
