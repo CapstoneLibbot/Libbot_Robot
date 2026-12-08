@@ -401,13 +401,14 @@ def _decode_qrs_multi_stage(
                 "qr_tilt_deg": float(hit.get("qr_tilt_deg", 0.0)),
             })
 
-    # 2. Per-book crop pass (boosts tilted/small QR codes)
+    # 2. Per-book crop pass (boosts tilted/small QR codes, including stickers at bottom of standing books)
     for book in books:
         x1, y1, x2, y2 = book["bbox"]
-        pad_x = max(8, int((x2 - x1) * 0.12))
-        pad_y = max(8, int((y2 - y1) * 0.12))
-        cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
-        cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+        pad_x = max(10, int((x2 - x1) * 0.14))
+        pad_top = max(8, int((y2 - y1) * 0.12))
+        pad_bottom = max(28, int((y2 - y1) * 0.48))
+        cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_top)
+        cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_bottom)
         crop = pil_full.crop((cx1, cy1, cx2, cy2))
         gray_crop = ImageOps.autocontrast(ImageOps.grayscale(crop), cutoff=1)
         sharpened = gray_crop.filter(ImageFilter.SHARPEN)
@@ -545,8 +546,11 @@ def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
         status = "OK" if matched_qr else "MISSING_QR"
         box_tilt = float(book["tilt_angle_deg"])
         qr_tilt = float(matched_qr.get("qr_tilt_deg", 0.0)) if matched_qr else 0.0
-        effective_tilt = qr_tilt if abs(qr_tilt) > abs(box_tilt) else box_tilt
-        effective_is_tilted = bool(book["is_tilted"]) or abs(effective_tilt) >= 6.5
+        # Prefer physical box tilt; only fall back to QR polygon tilt when strongly tilted (>= 13deg)
+        # to avoid perspective distortion near frame edges falsely flagging upright books.
+        use_qr_tilt = abs(qr_tilt) >= 13.0 and abs(qr_tilt) > abs(box_tilt)
+        effective_tilt = qr_tilt if use_qr_tilt else box_tilt
+        effective_is_tilted = bool(book["is_tilted"]) or abs(qr_tilt) >= 13.0
         enriched_books.append({
             "book_index": idx,
             "level_number": book["level_number"],
