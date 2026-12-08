@@ -512,3 +512,149 @@ class ShelfMotionController:
                 publisher.publish(Twist())
                 rclpy.spin_once(node, timeout_sec=0.05)
             node.destroy_node()
+
+    def sweep_along_shelf(
+        self,
+        start: Dict[str, float],
+        end: Dict[str, float],
+        context: Any,
+        on_progress: Any = None,
+        max_duration_sec: float | None = None,
+    ) -> Dict[str, Any]:
+        """Continuously sweep along start -> end while keeping heading and cross-track line."""
+        if self.gateway is None or self.gateway.localization_state != "LOCALIZED":
+            raise RuntimeError("Shelf scan requires a localized runtime gateway.")
+        import rclpy
+        from geometry_msgs.msg import Twist
+        from lifecycle_msgs.srv import GetState
+        from rclpy.time import Time
+
+        sx, sy = float(start["x"]), float(start["y"])
+        ex, ey = float(end["x"]), float(end["y"])
+        stheta = float(start.get("theta", 0.0))
+        dx_total, dy_total = ex - sx, ey - sy
+        length = math.hypot(dx_total, dy_total)
+        if length < 0.02:
+            return {"status": "ok", "distance_m": length, "traveled_m": 0.0, "remaining_m": length}
+
+        tx, ty = dx_total / length, dy_total / length
+        nx, ny = -ty, tx
+        if hasattr(context, "set"):
+            context.set("inventory_scan_start", {"x": sx, "y": sy, "theta": stheta})
+            context.set("inventory_scan_end", {"x": ex, "y": ey, "theta": float(end.get("theta", stheta))})
+
+        sweep_speed = max(0.05, min(0.25, float(self.settings.get("sweep_speed_mps", 0.14))))
+        min_speed = max(0.02, min(sweep_speed, float(self.settings.get("min_speed_mps", 0.04))))
+        min_angular_speed = max(0.03, min(0.15, float(self.settings.get("min_angular_speed_radps", 0.08))))
+        lateral_tolerance = max(0.01, min(0.08, float(self.settings.get("final_lateral_tolerance_m", self.settings.get("lateral_tolerance_m", 0.04)))))
+        heading_tolerance = max(0.03, min(0.35, float(self.settings.get("heading_tolerance_rad", 0.15))))
+        max_cross_track = max(0.15, float(self.settings.get("sweep_max_cross_track_m", 0.45)))
+        timeout_sec = float(max_duration_sec) if max_duration_sec is not None else max(
+            float(self.settings.get("sweep_timeout_sec", 90.0)),
+            (length / sweep_speed) * 3.0 + 15.0,
+        )
+
+        deadline = time.monotonic() + timeout_sec
+        node = rclpy.create_node(f"libot_shelf_sweep_{uuid.uuid4().hex[:8]}")
+        publisher = node.create_publisher(Twist, "/cmd_vel_nav", 10)
+        client = node.create_client(GetState, "/collision_monitor/get_state")
+        last_errors = None
+        traveled_along = 0.0
+        remaining_along = length
+        try:
+            if not client.wait_for_service(timeout_sec=2.0):
+                raise RuntimeError("Collision monitor is unavailable.")
+            next_check = 0.0
+            state_future = None
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                if self.cancelled.is_set() or context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
+                    raise RuntimeError("Shelf scan cancelled.")
+                if self.gateway.localization_state != "LOCALIZED":
+                    raise RuntimeError("Localization was lost during shelf scan.")
+                if now - (self.gateway._last_scan_monotonic or 0) > 1.0:
+                    raise RuntimeError("LiDAR data is stale during shelf scan.")
+                if state_future is None and now >= next_check:
+                    state_future = client.call_async(GetState.Request())
+                    next_check = now + 0.5
+                rclpy.spin_once(node, timeout_sec=0.05)
+                if state_future is not None:
+                    if state_future.done():
+                        if state_future.result() is None or state_future.result().current_state.label != "active":
+                            raise RuntimeError("Collision monitor is not active.")
+                        state_future = None
+                    elif now >= next_check:
+                        raise RuntimeError("Collision monitor state timed out.")
+                    else:
+                        publisher.publish(Twist())
+                        continue
+
+                try:
+                    stamped = self.gateway._tf_buffer.lookup_transform("map", "base_footprint", Time())
+                    stamp_ns = stamped.header.stamp.sec * 1_000_000_000 + stamped.header.stamp.nanosec
+                    age = (self.gateway._node.get_clock().now().nanoseconds - stamp_ns) / 1e9
+                    if stamp_ns <= 0 or age > 1.0 or age < -0.2:
+                        raise ValueError("stale transform")
+                    transform = stamped.transform
+                    q = transform.rotation
+                    yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                    rx, ry = float(transform.translation.x), float(transform.translation.y)
+                    dx, dy = ex - rx, ey - ry
+                    heading_error = math.atan2(math.sin(stheta - yaw), math.cos(stheta - yaw))
+                    if not all(math.isfinite(v) for v in (dx, dy, heading_error)):
+                        raise ValueError("non-finite pose")
+                except Exception as exc:
+                    raise RuntimeError(f"Shelf sweep pose unavailable: {exc}") from exc
+
+                if abs(heading_error) > 0.65:
+                    raise RuntimeError(f"Robot heading deviated from shelf orientation ({heading_error:.3f} rad).")
+
+                remaining_along = dx * tx + dy * ty
+                traveled_along = max(0.0, min(length, length - remaining_along))
+                cross_track = nx * dx + ny * dy
+                last_errors = (remaining_along, cross_track, heading_error)
+
+                if abs(cross_track) > max_cross_track:
+                    raise RuntimeError(
+                        f"Robot deviated too far from shelf scan line: {cross_track:.4f} m (limit {max_cross_track:.2f} m)."
+                    )
+
+                if self.gateway.navigation_zone_blocking_action("GOAL", {"x": rx, "y": ry}):
+                    raise RuntimeError("Shelf sweep route enters a restricted navigation zone.")
+
+                if on_progress is not None:
+                    on_progress(traveled_along, min(1.0, traveled_along / length))
+
+                if remaining_along <= lateral_tolerance and abs(heading_error) <= heading_tolerance:
+                    publisher.publish(Twist())
+                    return {
+                        "status": "ok",
+                        "distance_m": length,
+                        "traveled_m": length,
+                        "remaining_m": max(0.0, remaining_along),
+                    }
+
+                msg = Twist()
+                if abs(heading_error) > heading_tolerance:
+                    msg.angular.z = _bounded_correction(heading_error, heading_tolerance, 0.8, min_angular_speed, 0.20)
+                else:
+                    v_along = _bounded_correction(remaining_along, lateral_tolerance, 1.0, min_speed, sweep_speed)
+                    v_normal = _bounded_correction(cross_track, 0.015, 0.9, 0.01, 0.08)
+                    vx_world = v_along * tx + v_normal * nx
+                    vy_world = v_along * ty + v_normal * ny
+                    msg.linear.x = math.cos(yaw) * vx_world + math.sin(yaw) * vy_world
+                    msg.linear.y = -math.sin(yaw) * vx_world + math.cos(yaw) * vy_world
+                publisher.publish(msg)
+
+            details = ""
+            if last_errors is not None:
+                details = (
+                    f" Last errors: remaining={last_errors[0]:.3f} m, "
+                    f"cross_track={last_errors[1]:.3f} m, heading={last_errors[2]:.3f} rad."
+                )
+            raise RuntimeError("Shelf sweep timed out before reaching end_endpoint." + details)
+        finally:
+            for _ in range(3):
+                publisher.publish(Twist())
+                rclpy.spin_once(node, timeout_sec=0.05)
+            node.destroy_node()

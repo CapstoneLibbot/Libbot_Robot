@@ -1197,7 +1197,11 @@ class WorkflowEngine:
         hardware = self.settings.get("hardware", {})
 
         if (enriched.get("_inventory_shelf_scan")
-                or enriched.get("movement_mode") == "SHELF_SCAN"):
+                or enriched.get("movement_mode") == "SHELF_SCAN"
+                or (step_type == "SCAN" and (
+                    str(enriched.get("operation", "")).upper() == "SWEEP_AND_SCAN_SHELF"
+                    or bool(enriched.get("sweep_shelf"))
+                ))):
             enriched["_inventory_shelf_scan"] = True
             enriched["_inventory_scan_settings"] = hardware.get("inventory_scan", {})
             enriched["backend_base_url"] = (self.settings.get("backend", {}).get("base_url")
