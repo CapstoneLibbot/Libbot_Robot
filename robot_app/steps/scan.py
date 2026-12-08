@@ -380,7 +380,9 @@ class ScanStep(BaseStep):
                 or os.getenv("LIBOT_DATASET_DIR")
                 or "/home/admin/Libbot/dataset_books"
             )
-            save_dataset = bool(self.config.get("save_dataset_photos", True))
+            save_dataset = bool(
+                self.config.get("save_dataset_photos", os.getenv("LIBOT_SAVE_DATASET_PHOTOS", "0") == "1")
+            )
             inspection = self._inspect_live_frame(
                 save_raw_dir=dataset_dir if save_dataset else None,
                 file_prefix=f"{shelf_code}_seg{seg_idx + 1}",

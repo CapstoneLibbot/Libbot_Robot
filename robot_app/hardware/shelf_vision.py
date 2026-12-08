@@ -569,7 +569,11 @@ def _decode_qrs_multi_stage(
     return list(deduped.values())
 
 
-def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
+def analyze_shelf_frame(
+    frame: Any,
+    encoding: str = "utf-8",
+    include_missing_qr: bool = False,
+) -> Dict[str, Any]:
     """Full shelf camera pipeline: tier divider -> full-frame QRs -> book objects + tilt -> crop QRs."""
     rgb = _to_rgb_array(frame)
     tiers = detect_shelf_tiers(rgb)
@@ -668,6 +672,8 @@ def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
                     book["bbox"] = [x1, y1, x2, y2]
                     break
 
+        if matched_qr is None and not include_missing_qr:
+            continue
         status = "OK" if matched_qr else "MISSING_QR"
         box_tilt = float(book["tilt_angle_deg"])
         qr_tilt = float(matched_qr.get("qr_tilt_deg", 0.0)) if matched_qr else 0.0

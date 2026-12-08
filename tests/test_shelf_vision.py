@@ -37,7 +37,7 @@ class ShelfVisionTests(unittest.TestCase):
         self.assertEqual(tiers["divider_source"], "red_bar")
         self.assertTrue(132 <= tiers["divider_y"] <= 155)
 
-        res = analyze_shelf_frame(img)
+        res = analyze_shelf_frame(img, include_missing_qr=True)
         self.assertEqual(res["summary"]["tier_2_count"], 2)
         self.assertEqual(res["summary"]["tier_1_count"], 1)
         self.assertGreaterEqual(res["summary"]["tilted_count"], 1)
