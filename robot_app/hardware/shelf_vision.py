@@ -5,7 +5,7 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 
 def _to_rgb_array(frame: Any) -> np.ndarray:
@@ -254,10 +254,13 @@ def detect_book_objects(rgb: np.ndarray, tiers: Dict[str, Any]) -> List[Dict[str
         bw_s = x2_s - x1_s + 1
         bh_s = y2_s - y1_s + 1
 
-        # Reject thin border slivers or giant background blobs
+        # Reject thin border slivers, giant background blobs, or side-wall cardboard liners on poles
         if bw_s < 8 or bh_s < 8:
             continue
         if bw_s > int(sw * 0.70):
+            continue
+        near_pole = (x1_s <= x_min_s + max(4, int(sw * 0.04))) or (x2_s >= x_max_s - max(4, int(sw * 0.04)))
+        if near_pole and bw_s < max(14, int(sw * 0.06)) and bh_s > bw_s * 2.2:
             continue
 
         x1 = max(0, int(round(x1_s / scale)))
@@ -377,7 +380,9 @@ def _decode_qrs_multi_stage(
         cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
         cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
         crop = pil_full.crop((cx1, cy1, cx2, cy2))
-        enhanced = ImageEnhance.Contrast(ImageOps.grayscale(crop)).enhance(1.8)
+        gray_crop = ImageOps.autocontrast(ImageOps.grayscale(crop), cutoff=1)
+        sharpened = gray_crop.filter(ImageFilter.SHARPEN)
+        enhanced = ImageEnhance.Contrast(sharpened).enhance(1.6)
         upscaled = enhanced.resize((enhanced.width * 2, enhanced.height * 2), Image.Resampling.BICUBIC)
 
         crop_hits = _decode_qr_with_pyzbar(upscaled, encoding)
@@ -434,6 +439,23 @@ def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
         )
         if len(inside_qrs) <= 1:
             split_books.append(book)
+            continue
+        y_span = max(q["center_y"] for q in inside_qrs) - min(q["center_y"] for q in inside_qrs)
+        x_span = max(q["center_x"] for q in inside_qrs) - min(q["center_x"] for q in inside_qrs)
+        if y_span > x_span and y_span > 24:
+            q_sorted_y = sorted(inside_qrs, key=lambda q: q["center_y"])
+            y_bounds = [y1]
+            for i in range(len(q_sorted_y) - 1):
+                y_bounds.append(int((q_sorted_y[i]["center_y"] + q_sorted_y[i + 1]["center_y"]) / 2))
+            y_bounds.append(y2)
+            for i in range(len(q_sorted_y)):
+                sy1, sy2 = y_bounds[i], y_bounds[i + 1]
+                split_books.append({
+                    **book,
+                    "bbox": [x1, sy1, x2, sy2],
+                    "center_y": int((sy1 + sy2) / 2),
+                    "height": max(1, sy2 - sy1),
+                })
             continue
         boundaries = [x1]
         for i in range(len(inside_qrs) - 1):
