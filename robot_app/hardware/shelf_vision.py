@@ -177,7 +177,7 @@ def _compute_tilt_from_points(pts_yx: np.ndarray) -> Tuple[float, bool]:
     # Signed angle relative to nearest axis for optional deskewing
     nearest_axis = round(raw_angle / 90.0) * 90.0
     signed_tilt = raw_angle - nearest_axis
-    is_tilted = tilt_deg >= 10.0 and elongation >= 1.35
+    is_tilted = tilt_deg >= 6.5 and elongation >= 1.20
     _ = minor
     return round(float(signed_tilt), 1), bool(is_tilted)
 
@@ -298,12 +298,20 @@ def _decode_qr_with_pyzbar(pil_img: Image.Image, encoding: str) -> List[Dict[str
         value = code.data.decode(encoding, errors="ignore").strip()
         if not value:
             continue
+        polygon = getattr(code, "polygon", None) or []
+        qr_tilt_deg = 0.0
+        if len(polygon) >= 2:
+            p0, p1 = polygon[0], polygon[1]
+            edge_angle = math.degrees(math.atan2(p1.y - p0.y, p1.x - p0.x))
+            nearest = round(edge_angle / 90.0) * 90.0
+            qr_tilt_deg = round(edge_angle - nearest, 1)
         found.append({
             "qr_code": value,
             "left": int(code.rect.left),
             "top": int(code.rect.top),
             "width": int(code.rect.width),
             "height": int(code.rect.height),
+            "qr_tilt_deg": qr_tilt_deg,
         })
     return found
 
@@ -358,6 +366,7 @@ def _decode_qrs_multi_stage(
                 "center_y": cy,
                 "rect": [hit["left"], hit["top"], hit["left"] + hit["width"], hit["top"] + hit["height"]],
                 "level_number": 2 if cy < divider_y else 1,
+                "qr_tilt_deg": float(hit.get("qr_tilt_deg", 0.0)),
             })
 
     # 2. Per-book crop pass (boosts tilted/small QR codes)
@@ -391,6 +400,7 @@ def _decode_qrs_multi_stage(
                     cy1 + int((hit["top"] + hit["height"]) * scale_back),
                 ],
                 "level_number": 2 if hy < divider_y else 1,
+                "qr_tilt_deg": float(hit.get("qr_tilt_deg", 0.0)),
             })
 
     deduped: Dict[Tuple[str, int], Dict[str, Any]] = {}
@@ -459,14 +469,18 @@ def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
                 break
 
         status = "OK" if matched_qr else "MISSING_QR"
+        box_tilt = float(book["tilt_angle_deg"])
+        qr_tilt = float(matched_qr.get("qr_tilt_deg", 0.0)) if matched_qr else 0.0
+        effective_tilt = qr_tilt if abs(qr_tilt) > abs(box_tilt) else box_tilt
+        effective_is_tilted = bool(book["is_tilted"]) or abs(effective_tilt) >= 6.5
         enriched_books.append({
             "book_index": idx,
             "level_number": book["level_number"],
             "bbox": book["bbox"],
             "center_x": book["center_x"],
             "center_y": book["center_y"],
-            "is_tilted": book["is_tilted"],
-            "tilt_angle_deg": book["tilt_angle_deg"],
+            "is_tilted": effective_is_tilted,
+            "tilt_angle_deg": round(effective_tilt, 1),
             "qr_code": matched_qr["qr_code"] if matched_qr else None,
             "status": status,
         })
