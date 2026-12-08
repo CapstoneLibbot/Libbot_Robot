@@ -2,10 +2,133 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import os
+from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+
+_DEFAULT_ONNX_PATH = Path(__file__).resolve().parents[1] / "models" / "books_v1.onnx"
+_ONNX_LOCK = threading.Lock()
+_ONNX_SESSION: Any = None
+_ONNX_INIT_DONE = False
+
+
+def _get_onnx_session() -> Any:
+    global _ONNX_SESSION, _ONNX_INIT_DONE
+    if _ONNX_INIT_DONE:
+        return _ONNX_SESSION
+    with _ONNX_LOCK:
+        if _ONNX_INIT_DONE:
+            return _ONNX_SESSION
+        model_path = Path(os.getenv("LIBOT_SHELF_MODEL_PATH") or _DEFAULT_ONNX_PATH)
+        if model_path.is_file():
+            try:
+                import onnxruntime as ort
+                _ONNX_SESSION = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+            except Exception:
+                _ONNX_SESSION = None
+        _ONNX_INIT_DONE = True
+        return _ONNX_SESSION
+
+
+def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> List[int]:
+    if boxes.shape[0] == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: List[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[order[1:]] - inter + 1e-6
+        inds = np.where((inter / union) <= iou_thresh)[0]
+        order = order[inds + 1]
+    return keep
+
+
+def _detect_books_onnx(
+    rgb: np.ndarray,
+    tiers: Dict[str, Any],
+    conf_thresh: float = 0.50,
+) -> Optional[List[Dict[str, Any]]]:
+    session = _get_onnx_session()
+    if session is None:
+        return None
+    inp = session.get_inputs()[0]
+    imgsz = int(inp.shape[2]) if len(inp.shape) >= 4 and isinstance(inp.shape[2], int) else 512
+
+    h, w = rgb.shape[:2]
+    scale = min(imgsz / max(w, 1), imgsz / max(h, 1))
+    nw, nh = int(round(w * scale)), int(round(h * scale))
+    pad_x = (imgsz - nw) / 2.0
+    pad_y = (imgsz - nh) / 2.0
+
+    canvas = Image.new("RGB", (imgsz, imgsz), (114, 114, 114))
+    resized = Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR)
+    canvas.paste(resized, (int(pad_x), int(pad_y)))
+
+    tensor = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None, ...] / 255.0
+    outputs = session.run(None, {inp.name: tensor})[0]  # (1, 4 + nc, N)
+    preds = outputs[0].T  # (N, 4 + nc)
+    if preds.shape[1] < 5:
+        return []
+
+    class_scores = preds[:, 4:]
+    cls_ids = np.argmax(class_scores, axis=1)
+    scores = class_scores[np.arange(preds.shape[0]), cls_ids]
+    mask = scores >= conf_thresh
+    if not np.any(mask):
+        return []
+
+    preds = preds[mask]
+    cls_ids = cls_ids[mask]
+    scores = scores[mask]
+
+    cx, cy, bw, bh = preds[:, 0], preds[:, 1], preds[:, 2], preds[:, 3]
+    x1 = np.clip((cx - bw / 2.0 - int(pad_x)) / scale, 0, w - 1)
+    y1 = np.clip((cy - bh / 2.0 - int(pad_y)) / scale, 0, h - 1)
+    x2 = np.clip((cx + bw / 2.0 - int(pad_x)) / scale, 0, w - 1)
+    y2 = np.clip((cy + bh / 2.0 - int(pad_y)) / scale, 0, h - 1)
+    boxes = np.stack([x1, y1, x2, y2], axis=1)
+
+    keep = _nms_boxes(boxes, scores, iou_thresh=0.45)
+    books: List[Dict[str, Any]] = []
+    for i in keep:
+        bx1, by1, bx2, by2 = [int(round(v)) for v in boxes[i]]
+        if (bx2 - bx1) < 12 or (by2 - by1) < 12:
+            continue
+        bcx = int((bx1 + bx2) / 2)
+        bcy = int((by1 + by2) / 2)
+        if tiers.get("divider_source") == "red_bar":
+            if bcy < tiers["top_bar_bottom"] or bcy > tiers["bottom_bar_top"]:
+                continue
+        is_tilted = int(cls_ids[i]) == 1
+        books.append({
+            "level_number": 2 if bcy < tiers["divider_y"] else 1,
+            "bbox": [bx1, by1, bx2, by2],
+            "center_x": bcx,
+            "center_y": bcy,
+            "width": bx2 - bx1,
+            "height": by2 - by1,
+            "tilt_angle_deg": 15.0 if is_tilted else 0.0,
+            "is_tilted": is_tilted,
+            "confidence": round(float(scores[i]), 3),
+            "detector": "yolov8_onnx",
+        })
+
+    books.sort(key=lambda b: (-b["level_number"], b["center_x"]))
+    return books
 
 
 def _to_rgb_array(frame: Any) -> np.ndarray:
@@ -451,14 +574,16 @@ def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
     rgb = _to_rgb_array(frame)
     tiers = detect_shelf_tiers(rgb)
 
-    # Pass 1: decode full-frame QRs first so QR stickers fuse with their book body
-    pil_full = Image.fromarray(rgb)
-    seed_qr_rects: List[List[int]] = []
-    for variant in (pil_full, ImageEnhance.Contrast(ImageOps.grayscale(pil_full)).enhance(1.6)):
-        for hit in _decode_qr_with_pyzbar(variant, encoding):
-            seed_qr_rects.append([hit["left"], hit["top"], hit["left"] + hit["width"], hit["top"] + hit["height"]])
+    # Prefer trained YOLOv8 ONNX model when available; otherwise fall back to heuristic color/QR fusion
+    books = _detect_books_onnx(rgb, tiers)
+    if books is None:
+        pil_full = Image.fromarray(rgb)
+        seed_qr_rects: List[List[int]] = []
+        for variant in (pil_full, ImageEnhance.Contrast(ImageOps.grayscale(pil_full)).enhance(1.6)):
+            for hit in _decode_qr_with_pyzbar(variant, encoding):
+                seed_qr_rects.append([hit["left"], hit["top"], hit["left"] + hit["width"], hit["top"] + hit["height"]])
+        books = detect_book_objects(rgb, tiers, seed_qr_rects=seed_qr_rects)
 
-    books = detect_book_objects(rgb, tiers, seed_qr_rects=seed_qr_rects)
     qr_items = _decode_qrs_multi_stage(rgb, books, tiers["divider_y"], encoding=encoding)
 
     # If a wide book region contains multiple QRs (adjacent touching books), split horizontally
