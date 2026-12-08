@@ -1,4 +1,5 @@
 from .base_step import BaseStep
+from .camera import CaptureImageStep, OpenCameraStep
 from .display import DisplayStep
 from .end import EndStep
 from .evaluate import EvaluateStep
@@ -10,6 +11,8 @@ from .wait import WaitStep
 
 __all__ = [
     "BaseStep",
+    "CaptureImageStep",
+    "OpenCameraStep",
     "MoveStep",
     "ScanStep",
     "ProcessDataStep",

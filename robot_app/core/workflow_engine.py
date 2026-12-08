@@ -15,11 +15,13 @@ from core.context import RobotContext
 from hardware.barcode_scanner import BarcodeScanner
 from steps import (
     BaseStep,
+    CaptureImageStep,
     DisplayStep,
     EndStep,
     EvaluateStep,
     MoveStep,
     NotifyStep,
+    OpenCameraStep,
     ProcessDataStep,
     ScanStep,
     WaitStep,
@@ -37,6 +39,8 @@ class WorkflowEngine:
         "DISPLAY": DisplayStep,
         "WAIT": WaitStep,
         "NOTIFY": NotifyStep,
+        "OPEN_CAMERA": OpenCameraStep,
+        "CAPTURE_IMAGE": CaptureImageStep,
         "END": EndStep,
     }
 
