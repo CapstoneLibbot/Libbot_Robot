@@ -37,7 +37,7 @@ class MoveStep(BaseStep):
         self.zone_action_checker = self.config.get("_zone_action_checker")
         self.runtime_gateway = self.config.get("_runtime_gateway")
         self.shelf_motion = None
-        if self.config.get("_inventory_shelf_scan"):
+        if self.config.get("movement_mode") == "SHELF_SCAN" or self.config.get("require_lidar_shelf_alignment"):
             from hardware.shelf_motion import ShelfMotionController
             self.shelf_motion = ShelfMotionController(self.runtime_gateway, self.config.get("_inventory_scan_settings"))
 
@@ -291,7 +291,7 @@ class MoveStep(BaseStep):
         if validation_error is not None:
             return self._error_payload(context, validation_error)
 
-        if self.config.get("_inventory_shelf_scan"):
+        if self.config.get("movement_mode") == "SHELF_SCAN" and self.config.get("_inventory_shelf_scan"):
             try:
                 from steps.inventory_navigation import resolve_shelf_endpoints
                 start, end = resolve_shelf_endpoints(context, self.runtime_gateway)
@@ -441,22 +441,17 @@ class MoveStep(BaseStep):
                     capture = finish_capture()
 
         move_status = nav_result.get("move_status", "FAILED")
-        if move_status == "COMPLETED" and self.config.get("_inventory_shelf_scan"):
+        scan_settings = self.config.get("_inventory_scan_settings") or {}
+        require_lidar_align = bool(
+            self.config.get("require_lidar_shelf_alignment")
+            or scan_settings.get("require_lidar_shelf_alignment", False)
+        )
+        if move_status == "COMPLETED" and require_lidar_align and self.shelf_motion is not None:
             try:
-                pose = self.runtime_gateway._lookup_map_pose()
-                if not pose or math.hypot(pose["x"] - start["x"], pose["y"] - start["y"]) > 0.08:
-                    raise ValueError("Robot did not reach the scan start within 8 cm.")
-                heading = float(pose.get("yaw", pose.get("theta", 0))) - start["theta"]
-                if abs(math.atan2(math.sin(heading), math.cos(heading))) > 0.45:
-                    raise ValueError("Robot is not aligned with the shelf.")
-                self.shelf_motion.move_to(start, context)
-                self.shelf_motion.wait_stopped(context)
                 aligned = self.shelf_motion.align_to_shelf(context)
                 aligned_pose = aligned.get("pose")
                 if not aligned_pose:
                     raise RuntimeError("Robot pose unavailable after shelf alignment.")
-                from hardware.shelf_motion import shift_scan_path
-                shift_scan_path(context, aligned_pose["x"] - start["x"], aligned_pose["y"] - start["y"])
                 context.set("_inventory_alignment_active", True)
                 nav_result["final_pose"] = aligned_pose
                 nav_result["shelf_clearance_m"] = aligned["clearance_m"]
