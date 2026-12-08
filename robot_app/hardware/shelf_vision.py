@@ -190,12 +190,22 @@ def _book_foreground_mask(rgb: np.ndarray) -> np.ndarray:
 
     red_frame = _red_frame_mask(rgb)
     luminance = 0.299 * r + 0.587 * g + 0.114 * b
-    # Cardboard boxes have warm tan/brown hue (R > G > B), unlike neutral gray floor/wall
-    warm_cardboard = (r >= 80) & (g >= 60) & ((r - b) >= 20) & ((r - g) >= 4) & ((r - g) <= 46)
-    return warm_cardboard & (~red_frame) & (luminance >= 65)
+    # Cardboard boxes have warm tan/brown hue (R > G > B), excluding bright cream/white walls & neutral gray floor
+    warm_cardboard = (
+        (r >= 85)
+        & (g >= 65)
+        & ((r - b) >= 24)
+        & ((r - g) >= 5)
+        & ((r - g) <= 46)
+    )
+    return warm_cardboard & (~red_frame) & (luminance >= 68) & (luminance <= 210)
 
 
-def detect_book_objects(rgb: np.ndarray, tiers: Dict[str, Any]) -> List[Dict[str, Any]]:
+def detect_book_objects(
+    rgb: np.ndarray,
+    tiers: Dict[str, Any],
+    seed_qr_rects: Optional[List[List[int]]] = None,
+) -> List[Dict[str, Any]]:
     """Detect individual book objects on Tier 1 and Tier 2 and estimate tilt."""
     h, w = rgb.shape[:2]
     # Downsample to ~240px width for fast, noise-resistant connected-components
@@ -206,6 +216,18 @@ def detect_book_objects(rgb: np.ndarray, tiers: Dict[str, Any]) -> List[Dict[str
 
     fg_small = _book_foreground_mask(small_rgb)
     red_small = _red_frame_mask(small_rgb)
+
+    # Paint decoded QR sticker rects into fg_small (extended 3px upward) so white QR labels
+    # stay fused with the cardboard book body above them instead of splitting into 2 objects.
+    qr_protect = np.zeros_like(fg_small)
+    for rect in seed_qr_rects or []:
+        qx1 = max(0, int(round(rect[0] * scale)))
+        qy1 = max(0, int(round(rect[1] * scale)) - 3)
+        qx2 = min(sw - 1, int(round(rect[2] * scale)))
+        qy2 = min(sh - 1, int(round(rect[3] * scale)) + 1)
+        if qx2 > qx1 and qy2 > qy1:
+            fg_small[qy1 : qy2 + 1, qx1 : qx2 + 1] = True
+            qr_protect[qy1 : qy2 + 1, qx1 : qx2 + 1] = True
 
     # Clear outside shelf interior (inset slightly to ignore outer poles/side cardboard liners)
     inset_s = max(4, int(round(tiers["span_width"] * scale * 0.05)))
@@ -241,7 +263,7 @@ def detect_book_objects(rgb: np.ndarray, tiers: Dict[str, Any]) -> List[Dict[str
     closed = fg_small.copy()
     closed[1:-1, :] |= fg_small[:-2, :] & fg_small[2:, :]
     closed &= ~red_small
-    closed &= ~valley
+    closed &= (~valley) | qr_protect
     closed[div_top_s : div_bot_s + 1, :] = False
 
     min_area_small = max(40, int(sw * sh * 0.0020))
@@ -255,12 +277,19 @@ def detect_book_objects(rgb: np.ndarray, tiers: Dict[str, Any]) -> List[Dict[str
         bh_s = y2_s - y1_s + 1
 
         # Reject thin border slivers, giant background blobs, or side-wall cardboard liners on poles
-        if bw_s < 8 or bh_s < 8:
+        if bw_s < 10 or bh_s < 10:
             continue
         if bw_s > int(sw * 0.70):
             continue
-        near_pole = (x1_s <= x_min_s + max(4, int(sw * 0.04))) or (x2_s >= x_max_s - max(4, int(sw * 0.04)))
-        if near_pole and bw_s < max(14, int(sw * 0.06)) and bh_s > bw_s * 2.2:
+        col_red_left = float(red_small[y1_s:y2_s + 1, max(0, x1_s - 4):max(1, x1_s)].mean()) if x1_s > 0 else 0.0
+        col_red_right = float(red_small[y1_s:y2_s + 1, min(sw - 1, x2_s + 1):min(sw, x2_s + 5)].mean()) if x2_s + 1 < sw else 0.0
+        near_pole = (
+            (x1_s <= x_min_s + max(4, int(sw * 0.04)))
+            or (x2_s >= x_max_s - max(4, int(sw * 0.04)))
+            or col_red_left >= 0.35
+            or col_red_right >= 0.35
+        )
+        if near_pole and bw_s < max(16, int(sw * 0.07)) and bh_s > bw_s * 1.8:
             continue
 
         x1 = max(0, int(round(x1_s / scale)))
@@ -417,10 +446,18 @@ def _decode_qrs_multi_stage(
 
 
 def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
-    """Full shelf camera pipeline: tier divider -> book objects + tilt -> QR codes -> missing QR check."""
+    """Full shelf camera pipeline: tier divider -> full-frame QRs -> book objects + tilt -> crop QRs."""
     rgb = _to_rgb_array(frame)
     tiers = detect_shelf_tiers(rgb)
-    books = detect_book_objects(rgb, tiers)
+
+    # Pass 1: decode full-frame QRs first so QR stickers fuse with their book body
+    pil_full = Image.fromarray(rgb)
+    seed_qr_rects: List[List[int]] = []
+    for variant in (pil_full, ImageEnhance.Contrast(ImageOps.grayscale(pil_full)).enhance(1.6)):
+        for hit in _decode_qr_with_pyzbar(variant, encoding):
+            seed_qr_rects.append([hit["left"], hit["top"], hit["left"] + hit["width"], hit["top"] + hit["height"]])
+
+    books = detect_book_objects(rgb, tiers, seed_qr_rects=seed_qr_rects)
     qr_items = _decode_qrs_multi_stage(rgb, books, tiers["divider_y"], encoding=encoding)
 
     # If a wide book region contains multiple QRs (adjacent touching books), split horizontally
@@ -485,10 +522,25 @@ def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
             qkey = (qr["qr_code"].casefold(), qr["level_number"])
             if qkey in matched_qr_keys:
                 continue
-            if (x1 - margin) <= qr["center_x"] <= (x2 + margin) and (y1 - margin) <= qr["center_y"] <= (y2 + margin):
+            if (x1 - margin) <= qr["center_x"] <= (x2 + margin) and (y1 - margin) <= qr["center_y"] <= (y2 + 28):
                 matched_qr = qr
                 matched_qr_keys.add(qkey)
                 break
+        if matched_qr is None:
+            for qr in qr_items:
+                qkey = (qr["qr_code"].casefold(), qr["level_number"])
+                if qkey in matched_qr_keys or qr["level_number"] != book["level_number"]:
+                    continue
+                if (x1 - 12) <= qr["center_x"] <= (x2 + 12):
+                    matched_qr = qr
+                    matched_qr_keys.add(qkey)
+                    qrect = qr["rect"]
+                    x1 = min(x1, qrect[0])
+                    y1 = min(y1, qrect[1])
+                    x2 = max(x2, qrect[2])
+                    y2 = max(y2, qrect[3])
+                    book["bbox"] = [x1, y1, x2, y2]
+                    break
 
         status = "OK" if matched_qr else "MISSING_QR"
         box_tilt = float(book["tilt_angle_deg"])
