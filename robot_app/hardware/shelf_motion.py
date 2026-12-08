@@ -133,7 +133,7 @@ class ShelfMotionController:
         timeout = float(self.settings.get("shelf_adjust_timeout_sec", 20.0))
         if not all(math.isfinite(value) for value in (target, tolerance, speed, travel, timeout)) or not (
                 0.20 <= target <= 0.65 and 0.005 <= tolerance <= 0.05
-                and 0 < speed <= 0.05 and 0 < travel <= 0.25 and 0 < timeout <= 60):
+                and 0 < speed <= 0.05 and 0 < travel <= 0.80 and 0 < timeout <= 60):
             raise ValueError("Invalid shelf alignment settings")
         return target, tolerance, speed, travel, timeout
 
