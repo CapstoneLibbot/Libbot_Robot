@@ -363,8 +363,13 @@ class ScanStep(BaseStep):
                     "y": sy + (ey - sy) * fraction,
                     "theta": stheta,
                 }
-                shelf_motion.move_to(target, context)
-                shelf_motion.wait_stopped(context)
+                try:
+                    shelf_motion.move_to(target, context)
+                    shelf_motion.wait_stopped(context)
+                except Exception:
+                    break
+
+            self._report_sweep_progress(context, seg_idx + 1, segments, shelf)
 
             if settle_sec > 0:
                 time.sleep(settle_sec)
@@ -504,5 +509,36 @@ class ScanStep(BaseStep):
         }
         try:
             mqtt_transport.request_http("POST", f"{base_url}/api/workflow-data/inventory/evidence", body, timeout=10.0)
+        except Exception:
+            pass
+
+    def _report_sweep_progress(
+        self,
+        context: RobotContext,
+        segment_index: int,
+        segment_count: int,
+        shelf: Dict[str, Any],
+    ) -> None:
+        mqtt_transport = self.config.get("_mqtt_transport")
+        job_id = str(context.get("job_id") or context.get("task_id") or "")
+        execution_id = str(context.get("execution_id") or "")
+        if mqtt_transport is None or not job_id or not execution_id:
+            return
+        body = {
+            "jobId": job_id,
+            "executionId": execution_id,
+            "runtimeId": str(context.get("runtime_id") or "real"),
+            "status": "RUNNING",
+            "currentStepId": str(self.config.get("id") or "I50"),
+            "stepName": str(self.name or "SWEEP_AND_SCAN_SHELF"),
+            "stepType": "SCAN",
+            "result": {
+                "shelf_id": str(shelf.get("shelf_id") or ""),
+                "segment_index": segment_index,
+                "segment_count": segment_count,
+            },
+        }
+        try:
+            mqtt_transport.publish_event("job.execution.state", body, timeout=5.0)
         except Exception:
             pass
