@@ -403,6 +403,8 @@ class RobotRuntimeGateway:
             if not self.use_sim_time:
                 return self._failure("Simulation speed is available only for the SIM runtime.")
             return {"status": "ok", "multiplier": self.simulation_speed}
+        if command == "inspect_shelf":
+            return self._inspect_shelf(with_overlay=bool(payload.get("with_overlay", True)))
         if command == "set_simulation_speed":
             return self._set_simulation_speed(payload)
         if command == "set_initial_pose":
@@ -522,6 +524,33 @@ class RobotRuntimeGateway:
         if command == "stop_camera_stream":
             return self._stop_camera_stream()
         return None
+
+    def _inspect_shelf(self, with_overlay: bool = True) -> Dict[str, Any]:
+        import socket as _socket
+        from urllib.parse import urlparse as _urlparse
+
+        device = str(os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
+        parsed = _urlparse(device)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9011
+        try:
+            with _socket.create_connection((host, port), timeout=10.0) as conn:
+                conn.settimeout(15.0)
+                req = json.dumps({"command": "inspect_shelf", "with_overlay": with_overlay}).encode("utf-8") + b"\n"
+                conn.sendall(req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+            raw = b"".join(chunks).decode("utf-8").strip()
+            data = json.loads(raw) if raw else {}
+            return data if isinstance(data, dict) else self._failure("Invalid scanner response.")
+        except Exception as exc:
+            return self._failure(f"Shelf inspection failed: {exc}")
 
     def _start_camera_stream(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self.mqtt_transport is None:

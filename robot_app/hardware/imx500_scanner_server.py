@@ -432,6 +432,12 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = camera.capture_obstacle()
             elif payload.get("command") == "capture":
                 response = camera.capture()
+            elif payload.get("command") == "inspect_shelf":
+                result = camera.inspect_shelf(with_overlay=bool(payload.get("with_overlay", True)))
+                overlay_jpeg = result.pop("overlay_jpeg", None)
+                if overlay_jpeg is not None:
+                    result["image_base64"] = base64.b64encode(overlay_jpeg).decode("ascii")
+                response = result
             elif payload.get("command") == "scan":
                 try:
                     timeout_sec = min(max(float(payload.get("timeout_sec", 5)), 0.0), 120.0)
