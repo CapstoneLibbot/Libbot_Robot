@@ -1,0 +1,543 @@
+from __future__ import annotations
+
+from collections import deque
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+
+
+def _to_rgb_array(frame: Any) -> np.ndarray:
+    if isinstance(frame, Image.Image):
+        return np.asarray(frame.convert("RGB"), dtype=np.uint8)
+    arr = np.asarray(frame)
+    if arr.ndim == 2:
+        return np.stack([arr, arr, arr], axis=-1).astype(np.uint8)
+    if arr.shape[2] == 4:
+        return arr[:, :, :3].astype(np.uint8)
+    return arr.astype(np.uint8)
+
+
+def _red_frame_mask(rgb: np.ndarray) -> np.ndarray:
+    """Detect red/orange plastic bookshelf structure pixels."""
+    r = rgb[:, :, 0].astype(np.int16)
+    g = rgb[:, :, 1].astype(np.int16)
+    b = rgb[:, :, 2].astype(np.int16)
+    return (r >= 135) & ((r - g) >= 42) & ((r - b) >= 42)
+
+
+def _group_bands(indices: np.ndarray, max_gap: int = 4) -> List[Tuple[int, int]]:
+    if indices.size == 0:
+        return []
+    bands: List[Tuple[int, int]] = []
+    start = int(indices[0])
+    prev = int(indices[0])
+    for idx in indices[1:]:
+        val = int(idx)
+        if val - prev <= max_gap:
+            prev = val
+        else:
+            bands.append((start, prev))
+            start = val
+            prev = val
+    bands.append((start, prev))
+    return bands
+
+
+def detect_shelf_tiers(rgb: np.ndarray) -> Dict[str, Any]:
+    """Locate the red horizontal shelf bars to separate Tier 2 (top) and Tier 1 (bottom)."""
+    h, w = rgb.shape[:2]
+    red_mask = _red_frame_mask(rgb)
+
+    # Shelf horizontal span from vertical/overall red density
+    col_ratio = red_mask.mean(axis=0)
+    active_cols = np.where(col_ratio >= 0.08)[0]
+    if active_cols.size >= 10:
+        x_min = max(0, int(active_cols[0]))
+        x_max = min(w - 1, int(active_cols[-1]))
+    else:
+        x_min, x_max = 0, w - 1
+
+    span_w = max(1, x_max - x_min + 1)
+    row_ratio = red_mask[:, x_min : x_max + 1].mean(axis=1)
+
+    # Find horizontal red bands: solid horizontal bars have high continuous red density (>= 0.50)
+    bar_threshold = 0.50 if float(row_ratio.max()) >= 0.55 else 0.30
+    bar_rows = np.where(row_ratio >= bar_threshold)[0]
+    bands = _group_bands(bar_rows, max_gap=max(2, int(h * 0.008)))
+
+    # Filter out tiny 1-2px noise bands if thicker bars exist
+    scored_bands = []
+    for y0, y1 in bands:
+        thickness = y1 - y0 + 1
+        peak_ratio = float(row_ratio[y0 : y1 + 1].max())
+        center = int(round((y0 + y1) / 2.0))
+        scored_bands.append({
+            "y0": y0,
+            "y1": y1,
+            "center": center,
+            "thickness": thickness,
+            "peak_ratio": peak_ratio,
+        })
+
+    # Middle divider bar sits in [25%, 72%] of frame height; when multiple bars exist,
+    # prefer the bar closest to the vertical center (0.48 * h) rather than the bottom bar.
+    mid_candidates = [
+        b for b in scored_bands
+        if int(h * 0.25) <= b["center"] <= int(h * 0.72) and b["thickness"] >= 3
+    ]
+    if mid_candidates:
+        mid_bar = max(
+            mid_candidates,
+            key=lambda b: b["peak_ratio"] - 0.6 * abs(b["center"] / max(h, 1) - 0.46),
+        )
+        divider_y = mid_bar["center"]
+        divider_top = mid_bar["y0"]
+        divider_bottom = mid_bar["y1"]
+        divider_source = "red_bar"
+    else:
+        divider_y = int(h * 0.50)
+        divider_top = divider_y - 2
+        divider_bottom = divider_y + 2
+        divider_source = "fallback_mid"
+
+    top_candidates = [b for b in scored_bands if b["center"] < divider_top - int(h * 0.14)]
+    top_bar_bottom = min((b["y1"] for b in top_candidates), default=int(h * 0.04))
+
+    bottom_candidates = [b for b in scored_bands if b["center"] > divider_bottom + int(h * 0.14)]
+    bottom_bar_top = max((b["y0"] for b in bottom_candidates), default=int(h * 0.96))
+
+    return {
+        "frame_width": int(w),
+        "frame_height": int(h),
+        "divider_y": int(divider_y),
+        "divider_top": int(divider_top),
+        "divider_bottom": int(divider_bottom),
+        "top_bar_bottom": int(top_bar_bottom),
+        "bottom_bar_top": int(bottom_bar_top),
+        "shelf_x_min": int(x_min),
+        "shelf_x_max": int(x_max),
+        "divider_source": divider_source,
+        "span_width": int(span_w),
+    }
+
+
+def _connected_components(mask: np.ndarray, min_pixels: int = 35) -> List[np.ndarray]:
+    """Fast 4-connected components returning (N, 2) array of (y, x) coordinates per blob."""
+    h, w = mask.shape
+    visited = np.zeros((h, w), dtype=bool)
+    ys, xs = np.where(mask)
+    components: List[np.ndarray] = []
+
+    for start_y, start_x in zip(ys.tolist(), xs.tolist()):
+        if visited[start_y, start_x]:
+            continue
+        visited[start_y, start_x] = True
+        queue = deque([(start_y, start_x)])
+        pts: List[Tuple[int, int]] = []
+        while queue:
+            cy, cx = queue.popleft()
+            pts.append((cy, cx))
+            if cy > 0 and mask[cy - 1, cx] and not visited[cy - 1, cx]:
+                visited[cy - 1, cx] = True
+                queue.append((cy - 1, cx))
+            if cy + 1 < h and mask[cy + 1, cx] and not visited[cy + 1, cx]:
+                visited[cy + 1, cx] = True
+                queue.append((cy + 1, cx))
+            if cx > 0 and mask[cy, cx - 1] and not visited[cy, cx - 1]:
+                visited[cy, cx - 1] = True
+                queue.append((cy, cx - 1))
+            if cx + 1 < w and mask[cy, cx + 1] and not visited[cy, cx + 1]:
+                visited[cy, cx + 1] = True
+                queue.append((cy, cx + 1))
+        if len(pts) >= min_pixels:
+            components.append(np.asarray(pts, dtype=np.int32))
+    return components
+
+
+def _compute_tilt_from_points(pts_yx: np.ndarray) -> Tuple[float, bool]:
+    """Compute deviation angle (degrees) from horizontal/vertical axes using PCA."""
+    if len(pts_yx) < 20:
+        return 0.0, False
+    coords = pts_yx[:, ::-1].astype(np.float64)  # (x, y)
+    centered = coords - coords.mean(axis=0, keepdims=True)
+    cov = np.cov(centered, rowvar=False)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    major = eigvecs[:, int(np.argmax(eigvals))]
+    minor = eigvecs[:, int(np.argmin(eigvals))]
+    elongation = float(math.sqrt(max(eigvals.max(), 1e-6) / max(eigvals.min(), 1e-6)))
+    if elongation < 1.25:
+        return 0.0, False
+
+    raw_angle = math.degrees(math.atan2(major[1], major[0]))  # -180..180
+    # Distance to nearest 0 / 90 / -90 / 180 axis
+    mod90 = abs(raw_angle) % 90.0
+    tilt_deg = min(mod90, 90.0 - mod90)
+    # Signed angle relative to nearest axis for optional deskewing
+    nearest_axis = round(raw_angle / 90.0) * 90.0
+    signed_tilt = raw_angle - nearest_axis
+    is_tilted = tilt_deg >= 10.0 and elongation >= 1.35
+    _ = minor
+    return round(float(signed_tilt), 1), bool(is_tilted)
+
+
+def _book_foreground_mask(rgb: np.ndarray) -> np.ndarray:
+    """Highlight warm cardboard/book surfaces while excluding gray floor/wall & red shelf."""
+    r = rgb[:, :, 0].astype(np.int16)
+    g = rgb[:, :, 1].astype(np.int16)
+    b = rgb[:, :, 2].astype(np.int16)
+
+    red_frame = _red_frame_mask(rgb)
+    luminance = 0.299 * r + 0.587 * g + 0.114 * b
+    # Cardboard boxes have warm tan/brown hue (R > G > B), unlike neutral gray floor/wall
+    warm_cardboard = (r >= 80) & (g >= 60) & ((r - b) >= 20) & ((r - g) >= 4) & ((r - g) <= 46)
+    return warm_cardboard & (~red_frame) & (luminance >= 65)
+
+
+def detect_book_objects(rgb: np.ndarray, tiers: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Detect individual book objects on Tier 1 and Tier 2 and estimate tilt."""
+    h, w = rgb.shape[:2]
+    # Downsample to ~240px width for fast, noise-resistant connected-components
+    scale = min(1.0, 240.0 / max(w, 1))
+    sw = max(32, int(round(w * scale)))
+    sh = max(32, int(round(h * scale)))
+    small_rgb = np.asarray(Image.fromarray(rgb).resize((sw, sh), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+    fg_small = _book_foreground_mask(small_rgb)
+    red_small = _red_frame_mask(small_rgb)
+
+    # Clear outside shelf interior (inset slightly to ignore outer poles/side cardboard liners)
+    inset_s = max(4, int(round(tiers["span_width"] * scale * 0.05)))
+    x_min_s = max(0, int(round(tiers["shelf_x_min"] * scale)) + inset_s)
+    x_max_s = min(sw - 1, int(round(tiers["shelf_x_max"] * scale)) - inset_s)
+    if x_max_s > x_min_s + 10:
+        fg_small[:, :x_min_s] = False
+        fg_small[:, x_max_s + 1 :] = False
+
+    # Suppress red bars + small margin
+    div_top_s = max(0, int(round(tiers["divider_top"] * scale)) - 1)
+    div_bot_s = min(sh - 1, int(round(tiers["divider_bottom"] * scale)) + 1)
+    top_bot_s = max(0, int(round(tiers["top_bar_bottom"] * scale)) + 1)
+    bot_top_s = min(sh - 1, int(round(tiers["bottom_bar_top"] * scale)) - 1)
+
+    fg_small[:top_bot_s, :] = False
+    fg_small[bot_top_s:, :] = False
+    fg_small[div_top_s : div_bot_s + 1, :] = False
+
+    # Separate touching side-by-side books along dark vertical shadow valleys
+    gray_small = (
+        0.299 * small_rgb[:, :, 0].astype(np.float32)
+        + 0.587 * small_rgb[:, :, 1].astype(np.float32)
+        + 0.114 * small_rgb[:, :, 2].astype(np.float32)
+    )
+    valley = np.zeros_like(fg_small)
+    valley[:, 2:-2] = (
+        (gray_small[:, 2:-2] + 8.0 < gray_small[:, :-4])
+        & (gray_small[:, 2:-2] + 8.0 < gray_small[:, 4:])
+    )
+
+    # Bridge 1-2px gaps vertically (e.g. QR sticker), keep horizontal book gaps split
+    closed = fg_small.copy()
+    closed[1:-1, :] |= fg_small[:-2, :] & fg_small[2:, :]
+    closed &= ~red_small
+    closed &= ~valley
+    closed[div_top_s : div_bot_s + 1, :] = False
+
+    min_area_small = max(40, int(sw * sh * 0.0020))
+    components = _connected_components(closed, min_pixels=min_area_small)
+
+    books: List[Dict[str, Any]] = []
+    for pts in components:
+        y1_s, x1_s = int(pts[:, 0].min()), int(pts[:, 1].min())
+        y2_s, x2_s = int(pts[:, 0].max()), int(pts[:, 1].max())
+        bw_s = x2_s - x1_s + 1
+        bh_s = y2_s - y1_s + 1
+
+        # Reject thin border slivers or giant background blobs
+        if bw_s < 8 or bh_s < 8:
+            continue
+        if bw_s > int(sw * 0.70):
+            continue
+
+        x1 = max(0, int(round(x1_s / scale)))
+        y1 = max(0, int(round(y1_s / scale)))
+        x2 = min(w - 1, int(round((x2_s + 1) / scale)))
+        y2 = min(h - 1, int(round((y2_s + 1) / scale)))
+        cx = int((x1 + x2) / 2)
+        cy = int((y1 + y2) / 2)
+
+        level_number = 2 if cy < tiers["divider_y"] else 1
+        signed_tilt, is_tilted = _compute_tilt_from_points(pts)
+
+        books.append({
+            "level_number": level_number,
+            "bbox": [x1, y1, x2, y2],
+            "center_x": cx,
+            "center_y": cy,
+            "width": x2 - x1,
+            "height": y2 - y1,
+            "tilt_angle_deg": signed_tilt,
+            "is_tilted": is_tilted,
+            "area_px": int((x2 - x1) * (y2 - y1)),
+        })
+
+    # Sort Tier 2 left-to-right, then Tier 1 left-to-right
+    books.sort(key=lambda b: (-b["level_number"], b["center_x"]))
+    return books
+
+
+def _decode_qr_with_pyzbar(pil_img: Image.Image, encoding: str) -> List[Dict[str, Any]]:
+    try:
+        from pyzbar.pyzbar import ZBarSymbol, decode
+    except ImportError:
+        return []
+
+    found: List[Dict[str, Any]] = []
+    for code in decode(pil_img, symbols=[ZBarSymbol.QRCODE]):
+        value = code.data.decode(encoding, errors="ignore").strip()
+        if not value:
+            continue
+        found.append({
+            "qr_code": value,
+            "left": int(code.rect.left),
+            "top": int(code.rect.top),
+            "width": int(code.rect.width),
+            "height": int(code.rect.height),
+        })
+    return found
+
+
+def _decode_qr_with_cv2(rgb_crop: np.ndarray) -> List[Dict[str, Any]]:
+    try:
+        import cv2
+    except ImportError:
+        return []
+    detector = cv2.QRCodeDetector()
+    ok, decoded_info, points, _ = detector.detectAndDecodeMulti(rgb_crop)
+    if not ok or points is None:
+        return []
+    found: List[Dict[str, Any]] = []
+    for text, pts in zip(decoded_info, points):
+        val = str(text or "").strip()
+        if not val:
+            continue
+        xs = pts[:, 0]
+        ys = pts[:, 1]
+        x1, y1 = int(xs.min()), int(ys.min())
+        x2, y2 = int(xs.max()), int(ys.max())
+        found.append({
+            "qr_code": val,
+            "left": x1,
+            "top": y1,
+            "width": max(1, x2 - x1),
+            "height": max(1, y2 - y1),
+        })
+    return found
+
+
+def _decode_qrs_multi_stage(
+    rgb: np.ndarray,
+    books: List[Dict[str, Any]],
+    divider_y: int,
+    encoding: str = "utf-8",
+) -> List[Dict[str, Any]]:
+    """Decode QRs on full frame + enhanced/deskewed book crops, deduplicated by (qr_code, level)."""
+    h, w = rgb.shape[:2]
+    pil_full = Image.fromarray(rgb)
+    raw_hits: List[Dict[str, Any]] = []
+
+    # 1. Full-frame pass (original + contrast enhanced)
+    for variant in (pil_full, ImageEnhance.Contrast(ImageOps.grayscale(pil_full)).enhance(1.6)):
+        for hit in _decode_qr_with_pyzbar(variant, encoding):
+            cx = hit["left"] + hit["width"] // 2
+            cy = hit["top"] + hit["height"] // 2
+            raw_hits.append({
+                "qr_code": hit["qr_code"],
+                "center_x": cx,
+                "center_y": cy,
+                "rect": [hit["left"], hit["top"], hit["left"] + hit["width"], hit["top"] + hit["height"]],
+                "level_number": 2 if cy < divider_y else 1,
+            })
+
+    # 2. Per-book crop pass (boosts tilted/small QR codes)
+    for book in books:
+        x1, y1, x2, y2 = book["bbox"]
+        pad_x = max(8, int((x2 - x1) * 0.12))
+        pad_y = max(8, int((y2 - y1) * 0.12))
+        cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+        cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_y)
+        crop = pil_full.crop((cx1, cy1, cx2, cy2))
+        enhanced = ImageEnhance.Contrast(ImageOps.grayscale(crop)).enhance(1.8)
+        upscaled = enhanced.resize((enhanced.width * 2, enhanced.height * 2), Image.Resampling.BICUBIC)
+
+        crop_hits = _decode_qr_with_pyzbar(upscaled, encoding)
+        scale_back = 0.5
+        if not crop_hits:
+            crop_hits = _decode_qr_with_cv2(rgb[cy1:cy2, cx1:cx2])
+            scale_back = 1.0
+
+        for hit in crop_hits:
+            hx = cx1 + int((hit["left"] + hit["width"] / 2) * scale_back)
+            hy = cy1 + int((hit["top"] + hit["height"] / 2) * scale_back)
+            raw_hits.append({
+                "qr_code": hit["qr_code"],
+                "center_x": hx,
+                "center_y": hy,
+                "rect": [
+                    cx1 + int(hit["left"] * scale_back),
+                    cy1 + int(hit["top"] * scale_back),
+                    cx1 + int((hit["left"] + hit["width"]) * scale_back),
+                    cy1 + int((hit["top"] + hit["height"]) * scale_back),
+                ],
+                "level_number": 2 if hy < divider_y else 1,
+            })
+
+    deduped: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    for item in raw_hits:
+        key = (item["qr_code"].casefold(), int(item["level_number"]))
+        if key not in deduped:
+            deduped[key] = item
+    return list(deduped.values())
+
+
+def analyze_shelf_frame(frame: Any, encoding: str = "utf-8") -> Dict[str, Any]:
+    """Full shelf camera pipeline: tier divider -> book objects + tilt -> QR codes -> missing QR check."""
+    rgb = _to_rgb_array(frame)
+    tiers = detect_shelf_tiers(rgb)
+    books = detect_book_objects(rgb, tiers)
+    qr_items = _decode_qrs_multi_stage(rgb, books, tiers["divider_y"], encoding=encoding)
+
+    # If a wide book region contains multiple QRs (adjacent touching books), split horizontally
+    split_books: List[Dict[str, Any]] = []
+    for book in books:
+        x1, y1, x2, y2 = book["bbox"]
+        margin = 16
+        inside_qrs = sorted(
+            [
+                qr for qr in qr_items
+                if qr["level_number"] == book["level_number"]
+                and (x1 - margin) <= qr["center_x"] <= (x2 + margin)
+                and (y1 - margin) <= qr["center_y"] <= (y2 + margin)
+            ],
+            key=lambda q: q["center_x"],
+        )
+        if len(inside_qrs) <= 1:
+            split_books.append(book)
+            continue
+        boundaries = [x1]
+        for i in range(len(inside_qrs) - 1):
+            boundaries.append(int((inside_qrs[i]["center_x"] + inside_qrs[i + 1]["center_x"]) / 2))
+        boundaries.append(x2)
+        for i in range(len(inside_qrs)):
+            sx1, sx2 = boundaries[i], boundaries[i + 1]
+            split_books.append({
+                **book,
+                "bbox": [sx1, y1, sx2, y2],
+                "center_x": int((sx1 + sx2) / 2),
+                "width": max(1, sx2 - sx1),
+            })
+
+    books = split_books
+
+    # Match each QR item to a book bounding box
+    unmatched_qrs: List[Dict[str, Any]] = []
+    matched_qr_keys: set[Tuple[str, int]] = set()
+    enriched_books: List[Dict[str, Any]] = []
+
+    for idx, book in enumerate(books, start=1):
+        x1, y1, x2, y2 = book["bbox"]
+        margin = 16
+        matched_qr: Optional[Dict[str, Any]] = None
+        for qr in qr_items:
+            qkey = (qr["qr_code"].casefold(), qr["level_number"])
+            if qkey in matched_qr_keys:
+                continue
+            if (x1 - margin) <= qr["center_x"] <= (x2 + margin) and (y1 - margin) <= qr["center_y"] <= (y2 + margin):
+                matched_qr = qr
+                matched_qr_keys.add(qkey)
+                break
+
+        status = "OK" if matched_qr else "MISSING_QR"
+        enriched_books.append({
+            "book_index": idx,
+            "level_number": book["level_number"],
+            "bbox": book["bbox"],
+            "center_x": book["center_x"],
+            "center_y": book["center_y"],
+            "is_tilted": book["is_tilted"],
+            "tilt_angle_deg": book["tilt_angle_deg"],
+            "qr_code": matched_qr["qr_code"] if matched_qr else None,
+            "status": status,
+        })
+
+    for qr in qr_items:
+        qkey = (qr["qr_code"].casefold(), qr["level_number"])
+        if qkey not in matched_qr_keys:
+            unmatched_qrs.append(qr)
+            enriched_books.append({
+                "book_index": len(enriched_books) + 1,
+                "level_number": qr["level_number"],
+                "bbox": qr["rect"],
+                "center_x": qr["center_x"],
+                "center_y": qr["center_y"],
+                "is_tilted": False,
+                "tilt_angle_deg": 0.0,
+                "qr_code": qr["qr_code"],
+                "status": "QR_ONLY",
+            })
+
+    summary = {
+        "total_books": len(enriched_books),
+        "ok_count": sum(1 for b in enriched_books if b["status"] in ("OK", "QR_ONLY")),
+        "missing_qr_count": sum(1 for b in enriched_books if b["status"] == "MISSING_QR"),
+        "tilted_count": sum(1 for b in enriched_books if b["is_tilted"]),
+        "tier_1_count": sum(1 for b in enriched_books if b["level_number"] == 1),
+        "tier_2_count": sum(1 for b in enriched_books if b["level_number"] == 2),
+    }
+
+    return {
+        "tiers": tiers,
+        "books": enriched_books,
+        "qr_items": qr_items,
+        "unmatched_qrs": unmatched_qrs,
+        "summary": summary,
+    }
+
+
+def draw_debug_overlay(frame: Any, analysis: Dict[str, Any]) -> Image.Image:
+    """Draw tier divider line, book boxes, tilt status, and QR/missing-QR labels."""
+    rgb = _to_rgb_array(frame)
+    img = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(img)
+    tiers = analysis["tiers"]
+
+    # Draw Tier divider line
+    dy = tiers["divider_y"]
+    w = tiers["frame_width"]
+    draw.line([(0, dy), (w, dy)], fill=(0, 220, 255), width=3)
+    draw.text((12, max(4, dy - 18)), f"TIER 2 (ABOVE) | divider y={dy} ({tiers['divider_source']})", fill=(0, 220, 255))
+    draw.text((12, min(tiers["frame_height"] - 18, dy + 6)), "TIER 1 (BELOW)", fill=(0, 220, 255))
+
+    for book in analysis["books"]:
+        x1, y1, x2, y2 = book["bbox"]
+        if book["status"] == "MISSING_QR":
+            color = (239, 68, 68)  # Red
+        elif book["is_tilted"]:
+            color = (245, 158, 11)  # Amber
+        else:
+            color = (34, 197, 94)  # Green
+
+        draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+        parts = [f"T{book['level_number']} #{book['book_index']}"]
+        if book["qr_code"]:
+            parts.append(book["qr_code"])
+        else:
+            parts.append("NO_QR")
+        if book["is_tilted"]:
+            parts.append(f"TILT {book['tilt_angle_deg']}deg")
+        label = " | ".join(parts)
+        draw.rectangle([x1, max(0, y1 - 16), min(w, x1 + len(label) * 7 + 8), y1], fill=color)
+        draw.text((x1 + 4, max(0, y1 - 14)), label, fill=(255, 255, 255))
+
+    return img
