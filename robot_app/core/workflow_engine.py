@@ -1185,6 +1185,14 @@ class WorkflowEngine:
                     enriched[key] = step_def[key]
         else:
             enriched = dict(step_def)
+        step_id = str(enriched.get("id") or step_def.get("id") or "").strip()
+        step_overrides = self.context.get("step_overrides")
+        if step_id and isinstance(step_overrides, dict):
+            override = step_overrides.get(step_id)
+            if isinstance(override, dict):
+                for o_key, o_val in override.items():
+                    if o_val is not None and o_val != "":
+                        enriched[o_key] = o_val
         step_type = str(enriched.get("type", "WAIT")).upper()
         hardware = self.settings.get("hardware", {})
 
