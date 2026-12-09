@@ -93,15 +93,22 @@ class CaptureImageStep(BaseStep):
                 "delivery": "simulated",
             }
 
+        gateway = self.config.get("_runtime_gateway")
         try:
             with request.urlopen(_camera_snapshot_request(), timeout=3.0) as resp:
                 jpeg = resp.read()
-        except (OSError, error.URLError, error.HTTPError) as exc:
-            return {
-                "status": "error",
-                "type": "CAPTURE_IMAGE",
-                "error": f"Unable to capture camera image: {exc}",
-            }
+        except (OSError, error.URLError, error.HTTPError):
+            if gateway is not None and hasattr(gateway, "_start_camera_stream"):
+                gateway._start_camera_stream({"fps": int(self.config.get("fps", 10))})
+            try:
+                with request.urlopen(_camera_snapshot_request(), timeout=3.0) as resp:
+                    jpeg = resp.read()
+            except (OSError, error.URLError, error.HTTPError) as exc:
+                return {
+                    "status": "error",
+                    "type": "CAPTURE_IMAGE",
+                    "error": f"Unable to capture camera image: {exc}",
+                }
 
         if not jpeg:
             return {
