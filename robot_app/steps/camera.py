@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -125,6 +126,40 @@ class CaptureImageStep(BaseStep):
         target_path.write_bytes(jpeg)
         context.set("last_captured_image", str(target_path))
 
+        upload_info: Dict[str, Any] = {}
+        base_url = str(
+            self.config.get("backend_base_url")
+            or context.get("backend_base_url")
+            or os.getenv("LIBOT_BACKEND_URL", "")
+        ).strip()
+        job_id = str(context.get("job_id") or context.get("task_id") or "").strip()
+        execution_id = str(context.get("execution_id") or "").strip()
+        if base_url and job_id and execution_id:
+            try:
+                from hardware.patrol_evidence import PatrolEvidenceUploader
+
+                mqtt_transport = self.config.get("_mqtt_transport")
+                uploader = PatrolEvidenceUploader(
+                    base_url,
+                    job_id,
+                    runtime_id,
+                    execution_id,
+                    media_token_provider=(mqtt_transport.media_access_token if mqtt_transport is not None else None),
+                )
+                evidence_id = str(uuid.uuid4())
+                pose = context.get("current_pose")
+                upload_info = uploader.upload_and_record(
+                    evidence_id=evidence_id,
+                    evidence_type="CUSTOM_CAPTURE",
+                    path_id=None,
+                    image=jpeg,
+                    observed_at_utc=captured_at,
+                    robot_pose=pose if isinstance(pose, dict) else None,
+                    notify_librarian=False,
+                )
+            except Exception as exc:
+                upload_info = {"upload_status": "FAILED", "upload_error": str(exc)}
+
         return {
             "status": "captured",
             "type": "CAPTURE_IMAGE",
@@ -132,4 +167,5 @@ class CaptureImageStep(BaseStep):
             "bytes": len(jpeg),
             "captured_at": captured_at,
             "delivery": "delivered",
+            **upload_info,
         }
