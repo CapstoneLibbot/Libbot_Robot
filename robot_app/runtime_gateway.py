@@ -403,6 +403,8 @@ class RobotRuntimeGateway:
             if not self.use_sim_time:
                 return self._failure("Simulation speed is available only for the SIM runtime.")
             return {"status": "ok", "multiplier": self.simulation_speed}
+        if command == "inspect_shelf":
+            return self._inspect_shelf(with_overlay=bool(payload.get("with_overlay", True)))
         if command == "set_simulation_speed":
             return self._set_simulation_speed(payload)
         if command == "set_initial_pose":
@@ -522,6 +524,33 @@ class RobotRuntimeGateway:
         if command == "stop_camera_stream":
             return self._stop_camera_stream()
         return None
+
+    def _inspect_shelf(self, with_overlay: bool = True) -> Dict[str, Any]:
+        import socket as _socket
+        from urllib.parse import urlparse as _urlparse
+
+        device = str(os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
+        parsed = _urlparse(device)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9011
+        try:
+            with _socket.create_connection((host, port), timeout=10.0) as conn:
+                conn.settimeout(15.0)
+                req = json.dumps({"command": "inspect_shelf", "with_overlay": with_overlay}).encode("utf-8") + b"\n"
+                conn.sendall(req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+            raw = b"".join(chunks).decode("utf-8").strip()
+            data = json.loads(raw) if raw else {}
+            return data if isinstance(data, dict) else self._failure("Invalid scanner response.")
+        except Exception as exc:
+            return self._failure(f"Shelf inspection failed: {exc}")
 
     def _start_camera_stream(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self.mqtt_transport is None:
@@ -1212,9 +1241,13 @@ class RobotRuntimeGateway:
                 "speed_costmap_filter_info_server",
             )
             filters_ready = False
+            ready_filters: set[str] = set()
             while time.monotonic() < startup_deadline and self._navigation_process.poll() is None:
-                filters_ready = all(self._lifecycle_state(name, 0.15) == 3 for name in filter_nodes)
-                if filters_ready:
+                for name in filter_nodes:
+                    if name not in ready_filters and self._lifecycle_state(name, 0.6) == 3:
+                        ready_filters.add(name)
+                if len(ready_filters) == len(filter_nodes):
+                    filters_ready = True
                     break
                 time.sleep(0.2)
             if not filters_ready:
@@ -1523,6 +1556,7 @@ class RobotRuntimeGateway:
                     return
                 self.navigation_mode_state = "ACTIVATING"
                 lifecycle_started = self._navigation_lifecycle_started
+                lifecycle_paused = self._navigation_lifecycle_paused
 
             command = "RESUME" if lifecycle_started and lifecycle_paused else None
             if not lifecycle_started:
@@ -1595,6 +1629,29 @@ class RobotRuntimeGateway:
                     with self._lock:
                         self._navigation_lifecycle_paused = True
                 self._fail_localization_attempt(attempt_id, "NAV2_ACTIVATION_FAILED")
+                return
+
+            # The action server can be active before its TF listener has
+            # received the robot frames. Require a continuous interval of
+            # available map poses before advertising READY and auto-returning.
+            tf_deadline = time.monotonic() + 7.0
+            tf_stable_since = None
+            while self._running and time.monotonic() < tf_deadline:
+                with self._lock:
+                    if attempt_id != self._localization_attempt_id:
+                        return
+                now = time.monotonic()
+                pose = self._lookup_map_pose()
+                if pose and all(math.isfinite(float(pose.get(key, float('nan')))) for key in ("x", "y", "yaw")):
+                    tf_stable_since = tf_stable_since or now
+                    if now - tf_stable_since >= 2.0:
+                        break
+                else:
+                    tf_stable_since = None
+                time.sleep(0.1)
+            else:
+                if self._running:
+                    self._fail_localization_attempt(attempt_id, "NAV2_TF_NOT_READY")
                 return
 
             with self._lock:

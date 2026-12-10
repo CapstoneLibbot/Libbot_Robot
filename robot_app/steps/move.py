@@ -37,7 +37,7 @@ class MoveStep(BaseStep):
         self.zone_action_checker = self.config.get("_zone_action_checker")
         self.runtime_gateway = self.config.get("_runtime_gateway")
         self.shelf_motion = None
-        if self.config.get("_inventory_shelf_scan"):
+        if self.config.get("movement_mode") == "SHELF_SCAN" or self.config.get("require_lidar_shelf_alignment"):
             from hardware.shelf_motion import ShelfMotionController
             self.shelf_motion = ShelfMotionController(self.runtime_gateway, self.config.get("_inventory_scan_settings"))
 
@@ -67,14 +67,29 @@ class MoveStep(BaseStep):
             target = {"x": start["x"] + (end["x"] - start["x"]) * fraction,
                       "y": start["y"] + (end["y"] - start["y"]) * fraction,
                       "theta": start["theta"]}
+            is_final = index + 1 == segments
+            if is_final:
+                target["_final_scan_endpoint"] = True
             initial_pose = self.runtime_gateway._lookup_map_pose()
             if not initial_pose:
                 raise RuntimeError("Robot pose unavailable before inventory movement.")
-            self.shelf_motion.move_to(target, context)
-            self.shelf_motion.wait_stopped(context)
-            actual_pose = self.runtime_gateway._lookup_map_pose()
-            if not actual_pose:
-                raise RuntimeError("Robot pose unavailable after inventory movement.")
+            for attempt in range(3 if is_final else 1):
+                self.shelf_motion.move_to(target, context)
+                self.shelf_motion.wait_stopped(context)
+                alignment = self.shelf_motion.align_and_shift_path(context)
+                target["x"] += alignment["shift_x"]
+                target["y"] += alignment["shift_y"]
+                actual_pose = self.runtime_gateway._lookup_map_pose()
+                if not actual_pose:
+                    raise RuntimeError("Robot pose unavailable after inventory movement.")
+                if not is_final:
+                    break
+                lateral_error = abs(((target["x"] - actual_pose["x"]) * (end["x"] - start["x"])
+                                     + (target["y"] - actual_pose["y"]) * (end["y"] - start["y"])) / length)
+                if lateral_error <= 0.02:
+                    break
+            else:
+                raise RuntimeError("Robot did not reach the final shelf endpoint within 2 cm.")
             context.set("inventory_scan_index", index + 1)
             context.set("inventory_scan_complete", index + 1 == segments)
             context.set("current_pose", actual_pose)
@@ -82,7 +97,8 @@ class MoveStep(BaseStep):
             displacement = math.hypot(actual_pose["x"] - initial_pose["x"], actual_pose["y"] - initial_pose["y"])
             return {"status": "ok", "type": "MOVE", "move_status": "COMPLETED", "target": target,
                     "final_pose": actual_pose, "start_pose": initial_pose, "actual_displacement_m": displacement,
-                    "segment_index": index + 1, "segment_count": segments}
+                    "segment_index": index + 1, "segment_count": segments,
+                    "shelf_clearance_m": alignment["clearance_m"]}
         except (ValueError, TypeError, KeyError, RuntimeError, OSError, ImportError) as exc:
             self.stop()
             return self._error_payload(
@@ -275,7 +291,7 @@ class MoveStep(BaseStep):
         if validation_error is not None:
             return self._error_payload(context, validation_error)
 
-        if self.config.get("_inventory_shelf_scan"):
+        if self.config.get("movement_mode") == "SHELF_SCAN" and self.config.get("_inventory_shelf_scan"):
             try:
                 from steps.inventory_navigation import resolve_shelf_endpoints
                 start, end = resolve_shelf_endpoints(context, self.runtime_gateway)
@@ -290,6 +306,8 @@ class MoveStep(BaseStep):
                     scan_complete = False
                 context.set("inventory_scan_start", start)
                 context.set("inventory_scan_end", end)
+                context.set("_inventory_alignment_active", False)
+                context.set("_inventory_shelf_reference", None)
                 context.set("inventory_scan_segments", segments)
                 context.set("inventory_scan_index", 0)
                 context.set("inventory_scan_complete", scan_complete)
@@ -423,16 +441,20 @@ class MoveStep(BaseStep):
                     capture = finish_capture()
 
         move_status = nav_result.get("move_status", "FAILED")
-        if move_status == "COMPLETED" and self.config.get("_inventory_shelf_scan"):
+        scan_settings = self.config.get("_inventory_scan_settings") or {}
+        require_lidar_align = bool(
+            self.config.get("require_lidar_shelf_alignment")
+            or scan_settings.get("require_lidar_shelf_alignment", False)
+        )
+        if move_status == "COMPLETED" and require_lidar_align and self.shelf_motion is not None:
             try:
-                pose = self.runtime_gateway._lookup_map_pose()
-                if not pose or math.hypot(pose["x"] - start["x"], pose["y"] - start["y"]) > 0.08:
-                    raise ValueError("Robot did not reach the scan start within 8 cm.")
-                heading = float(pose.get("yaw", pose.get("theta", 0))) - start["theta"]
-                if abs(math.atan2(math.sin(heading), math.cos(heading))) > 0.45:
-                    raise ValueError("Robot is not aligned with the shelf.")
-                self.shelf_motion.move_to(start, context)
-                self.shelf_motion.wait_stopped(context)
+                aligned = self.shelf_motion.align_to_shelf(context)
+                aligned_pose = aligned.get("pose")
+                if not aligned_pose:
+                    raise RuntimeError("Robot pose unavailable after shelf alignment.")
+                context.set("_inventory_alignment_active", True)
+                nav_result["final_pose"] = aligned_pose
+                nav_result["shelf_clearance_m"] = aligned["clearance_m"]
             except (ValueError, TypeError, KeyError, RuntimeError, OSError, ImportError) as exc:
                 self.stop()
                 try:
@@ -465,6 +487,7 @@ class MoveStep(BaseStep):
             "status": "ok" if move_status == "COMPLETED" or self.config.get("continue_on_failure") else "error",
             "type": "MOVE",
             "move_status": move_status,
+            "shelf_clearance_m": nav_result.get("shelf_clearance_m"),
             "target": requested_target,
             "final_pose": final_pose,
             "nav2_result_code": nav2_result_code,

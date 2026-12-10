@@ -130,6 +130,20 @@ class ProcessDataStep(BaseStep):
                         "reportType": payload.get("report_type", "INVENTORY"),
                     },
                 )
+            elif self.operation == "ADVANCE_INVENTORY_SCOPE":
+                shelves = payload.get("shelves") if isinstance(payload, dict) else None
+                shelves = shelves if isinstance(shelves, list) else (context.get("inventory_shelves") or [])
+                raw_idx = payload.get("current_shelf_index") if isinstance(payload, dict) else None
+                idx = -1 if raw_idx is None else int(raw_idx)
+                next_idx = idx + 1
+                has_next = 0 <= next_idx < len(shelves)
+                current_shelf = shelves[next_idx] if has_next else None
+                data = {
+                    "current_shelf": current_shelf,
+                    "current_shelf_index": next_idx,
+                    "has_next": has_next,
+                    "remaining_count": max(0, len(shelves) - next_idx),
+                }
             elif self.operation in INVENTORY_ACTIONS:
                 inventory_result = InventoryActionClient(self._json_request, self._idempotency_key).execute(
                     self.operation,

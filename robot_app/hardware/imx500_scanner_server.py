@@ -16,6 +16,7 @@ from socketserver import StreamRequestHandler, ThreadingTCPServer
 from typing import Any
 
 from hardware.qr_code_reader import decode_qr_codes
+from hardware.shelf_vision import analyze_shelf_frame, draw_debug_overlay
 
 
 def _imx500_cameras() -> list[tuple[int, dict[str, Any]]]:
@@ -176,6 +177,44 @@ class CameraFrames:
     def capture(self) -> dict[str, Any]:
         sequence, _, jpeg = self.wait_for_frame(timeout=5.0)
         return {"status": "captured", "sequence": sequence, "image_base64": base64.b64encode(jpeg).decode("ascii")}
+
+    def inspect_shelf(
+        self,
+        with_overlay: bool = False,
+        save_raw_dir: str | None = None,
+        file_prefix: str = "shelf",
+    ) -> dict[str, Any]:
+        sequence, frame, raw_jpeg = self.wait_for_frame(timeout=5.0)
+        saved_path: str | None = None
+        if save_raw_dir:
+            try:
+                from pathlib import Path
+                target_dir = Path(save_raw_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                safe_prefix = "".join(c if c.isalnum() or c in "-_" else "_" for c in file_prefix)[:40] or "shelf"
+                out_file = target_dir / f"{safe_prefix}_{stamp}_f{sequence}.jpg"
+                out_file.write_bytes(raw_jpeg)
+                saved_path = str(out_file)
+            except Exception:
+                saved_path = None
+
+        analysis = analyze_shelf_frame(frame)
+        result: dict[str, Any] = {
+            "status": "ok",
+            "sequence": sequence,
+            "tiers": analysis["tiers"],
+            "books": analysis["books"],
+            "summary": analysis["summary"],
+        }
+        if saved_path:
+            result["saved_raw_path"] = saved_path
+        if with_overlay:
+            overlay = draw_debug_overlay(frame, analysis)
+            buf = io.BytesIO()
+            overlay.save(buf, format="JPEG", quality=88)
+            result["overlay_jpeg"] = buf.getvalue()
+        return result
 
     def capture_obstacle(self) -> dict[str, Any]:
         with self._condition:
@@ -414,6 +453,16 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = camera.capture_obstacle()
             elif payload.get("command") == "capture":
                 response = camera.capture()
+            elif payload.get("command") == "inspect_shelf":
+                result = camera.inspect_shelf(
+                    with_overlay=bool(payload.get("with_overlay", True)),
+                    save_raw_dir=str(payload["save_raw_dir"]) if payload.get("save_raw_dir") else None,
+                    file_prefix=str(payload.get("file_prefix") or "shelf"),
+                )
+                overlay_jpeg = result.pop("overlay_jpeg", None)
+                if overlay_jpeg is not None:
+                    result["image_base64"] = base64.b64encode(overlay_jpeg).decode("ascii")
+                response = result
             elif payload.get("command") == "scan":
                 try:
                     timeout_sec = min(max(float(payload.get("timeout_sec", 5)), 0.0), 120.0)
@@ -460,6 +509,32 @@ class CameraStreamHandler(BaseHTTPRequestHandler):
         if self.path == "/snapshot.jpg":
             try:
                 _, _, jpeg = server.camera.wait_for_frame(timeout=5)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpeg)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(jpeg)
+            except Exception as exc:
+                self.send_error(503, str(exc))
+            return
+        if self.path == "/inspect-shelf":
+            try:
+                result = server.camera.inspect_shelf(with_overlay=False)
+                payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+            except Exception as exc:
+                self.send_error(503, str(exc))
+            return
+        if self.path == "/inspect-shelf.jpg":
+            try:
+                result = server.camera.inspect_shelf(with_overlay=True)
+                jpeg = result["overlay_jpeg"]
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(jpeg)))

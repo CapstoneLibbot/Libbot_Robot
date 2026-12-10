@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import json
+import logging
+import math
 import os
+import socket
+import threading
 import time
+import uuid
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from core.context import RobotContext
 from hardware.barcode_scanner import BarcodeScanner
 from steps.base_step import BaseStep
+
+logger = logging.getLogger(__name__)
 
 
 class ScanStep(BaseStep):
@@ -32,6 +41,9 @@ class ScanStep(BaseStep):
         }
         self.scanner = BarcodeScanner(scanner_settings)
     def execute(self, context: RobotContext) -> Any:
+        op = str(self.config.get("operation") or self.config.get("action") or self.name or "").upper()
+        if op == "SWEEP_AND_SCAN_SHELF" or self.config.get("sweep_shelf"):
+            return self._sweep_and_scan_shelf(context)
         if not self.config.get("_inventory_shelf_scan"):
             return self._scan_once(context)
         if context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
@@ -298,3 +310,354 @@ class ScanStep(BaseStep):
         if self.expected_prefix and not str(value).startswith(str(self.expected_prefix)):
             return f"Scanned value does not start with expected prefix '{self.expected_prefix}'."
         return None
+
+    def _sweep_and_scan_shelf(self, context: RobotContext) -> Dict[str, Any]:
+        started_at = time.monotonic()
+        shelf = context.get("current_shelf")
+        if not isinstance(shelf, dict):
+            return {
+                "status": "error",
+                "type": "SCAN",
+                "scan_status": "FAILED",
+                "message": "current_shelf is missing from context.",
+            }
+
+        start_ep = shelf.get("start_endpoint") or shelf.get("endpoint") or {}
+        end_ep = shelf.get("end_endpoint") or start_ep
+        try:
+            sx, sy = float(start_ep["x"]), float(start_ep["y"])
+            stheta = float(start_ep.get("theta", 0.0))
+            ex, ey = float(end_ep["x"]), float(end_ep["y"])
+        except (KeyError, TypeError, ValueError):
+            return {
+                "status": "error",
+                "type": "SCAN",
+                "scan_status": "FAILED",
+                "message": "Shelf start/end coordinates are invalid.",
+            }
+
+        step_width_m = max(0.15, float(self.config.get("step_width_m", 0.35)))
+        settle_sec = max(0.0, float(self.config.get("settle_ms", 350)) / 1000.0)
+        length = math.hypot(ex - sx, ey - sy)
+        segments = 1 if length < 0.05 else max(1, math.ceil(length / step_width_m) + 1)
+
+        shelf_motion = self.config.get("_shelf_motion")
+        if shelf_motion is None and self.config.get("_runtime_gateway") is not None:
+            from hardware.shelf_motion import ShelfMotionController
+            shelf_motion = ShelfMotionController(
+                self.config.get("_runtime_gateway"),
+                self.config.get("_inventory_scan_settings"),
+            )
+        seen_qrs: Dict[tuple[str, int], Dict[str, Any]] = {}
+        missing_qr_books: list[Dict[str, Any]] = []
+        tilted_books: list[Dict[str, Any]] = []
+        shelf_code = str(shelf.get("shelf_code") or shelf.get("shelf_name") or shelf.get("shelf_id") or "shelf")
+        dataset_dir = str(
+            self.config.get("dataset_dir")
+            or os.getenv("LIBOT_DATASET_DIR")
+            or "/home/admin/Libbot/dataset_books"
+        )
+        save_dataset = bool(
+            self.config.get("save_dataset_photos", os.getenv("LIBOT_SAVE_DATASET_PHOTOS", "0") == "1")
+        )
+        segments_completed = 0
+        reached_end = length < 0.05
+
+        def _process_inspection(inspection: Dict[str, Any], seg_number: int) -> None:
+            if inspection.get("status") != "ok":
+                return
+            books = inspection.get("books") or []
+            seg_has_issue = False
+            for book in books:
+                lvl = int(book.get("level_number", 1))
+                is_tilted = bool(book.get("is_tilted", False))
+                tilt_deg = float(book.get("tilt_angle_deg", 0.0))
+                qr = book.get("qr_code")
+                if qr:
+                    key = (str(qr).casefold(), lvl)
+                    if key not in seen_qrs:
+                        seen_qrs[key] = {
+                            "qr_code": str(qr),
+                            "level_number": lvl,
+                            "is_tilted": is_tilted,
+                            "tilt_angle_deg": tilt_deg,
+                        }
+                    if is_tilted:
+                        seg_has_issue = True
+                        tilted_books.append({
+                            "qr_code": str(qr),
+                            "level_number": lvl,
+                            "tilt_angle_deg": tilt_deg,
+                            "segment": seg_number,
+                        })
+                elif book.get("status") == "MISSING_QR":
+                    seg_has_issue = True
+                    missing_qr_books.append({
+                        "level_number": lvl,
+                        "bbox": book.get("bbox"),
+                        "is_tilted": is_tilted,
+                        "tilt_angle_deg": tilt_deg,
+                        "segment": seg_number,
+                    })
+
+            if seg_has_issue and inspection.get("image_base64"):
+                self._upload_inventory_evidence(
+                    context=context,
+                    shelf=shelf,
+                    image_base64=str(inspection["image_base64"]),
+                    tilted_books=tilted_books,
+                    missing_qr_books=missing_qr_books,
+                )
+
+        use_continuous_sweep = (
+            bool(self.config.get("continuous", True))
+            and length >= 0.05
+            and shelf_motion is not None
+            and hasattr(shelf_motion, "sweep_along_shelf")
+        )
+
+        if use_continuous_sweep:
+            # Capture initial frame at start_endpoint before moving
+            self._report_sweep_progress(context, 1, segments, shelf)
+            if settle_sec > 0:
+                time.sleep(settle_sec)
+            _process_inspection(
+                self._inspect_live_frame(
+                    save_raw_dir=dataset_dir if save_dataset else None,
+                    file_prefix=f"{shelf_code}_seg1",
+                ),
+                1,
+            )
+            segments_completed = 1
+
+            state_lock = threading.Lock()
+            inspect_state = {"next_dist": step_width_m, "seg_num": 1, "busy": False}
+            worker_threads: list[threading.Thread] = []
+
+            def _capture_async(seg_number: int) -> None:
+                try:
+                    insp = self._inspect_live_frame(
+                        save_raw_dir=dataset_dir if save_dataset else None,
+                        file_prefix=f"{shelf_code}_seg{seg_number}",
+                    )
+                    with state_lock:
+                        _process_inspection(insp, seg_number)
+                finally:
+                    with state_lock:
+                        inspect_state["busy"] = False
+
+            def _on_progress(traveled_m: float, _fraction: float) -> None:
+                with state_lock:
+                    if inspect_state["busy"] or traveled_m < inspect_state["next_dist"]:
+                        return
+                    if inspect_state["seg_num"] >= segments - 1:
+                        return
+                    inspect_state["seg_num"] += 1
+                    seg_num = inspect_state["seg_num"]
+                    inspect_state["next_dist"] = traveled_m + step_width_m
+                    inspect_state["busy"] = True
+                self._report_sweep_progress(context, seg_num, segments, shelf)
+                t = threading.Thread(target=_capture_async, args=(seg_num,), daemon=True)
+                worker_threads.append(t)
+                t.start()
+
+            try:
+                sweep_timeout = max(30.0, self.timeout_sec - max(0.0, time.monotonic() - started_at) - 5.0)
+                shelf_motion.sweep_along_shelf(
+                    start={"x": sx, "y": sy, "theta": stheta},
+                    end={"x": ex, "y": ey, "theta": float(end_ep.get("theta", stheta))},
+                    context=context,
+                    on_progress=_on_progress,
+                    max_duration_sec=sweep_timeout,
+                )
+                reached_end = True
+            except Exception as exc:
+                for t in worker_threads:
+                    t.join(timeout=2.0)
+                logger.warning("SWEEP_AND_SCAN_SHELF motion failed on shelf %s: %s", shelf_code, exc)
+                return {
+                    "status": "error",
+                    "type": "SCAN",
+                    "scan_status": "FAILED",
+                    "message": f"Shelf sweep failed before reaching end_endpoint: {exc}",
+                    "segments_completed": inspect_state["seg_num"],
+                    "reached_end": False,
+                    "scanned_items": list(seen_qrs.values()),
+                    "scanned_count": len(seen_qrs),
+                }
+
+            for t in worker_threads:
+                t.join(timeout=5.0)
+
+            # Capture final frame cleanly after stopping at end_endpoint
+            self._report_sweep_progress(context, segments, segments, shelf)
+            if settle_sec > 0:
+                time.sleep(settle_sec)
+            _process_inspection(
+                self._inspect_live_frame(
+                    save_raw_dir=dataset_dir if save_dataset else None,
+                    file_prefix=f"{shelf_code}_seg{segments}",
+                ),
+                segments,
+            )
+            segments_completed = segments
+        else:
+            for seg_idx in range(segments):
+                if context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
+                    return {
+                        "status": "error",
+                        "type": "SCAN",
+                        "scan_status": "FAILED",
+                        "message": "Inventory sweep cancelled.",
+                    }
+                if seg_idx > 0 and shelf_motion is not None:
+                    fraction = min(seg_idx / max(segments - 1, 1), 1.0)
+                    target = {
+                        "x": sx + (ex - sx) * fraction,
+                        "y": sy + (ey - sy) * fraction,
+                        "theta": stheta,
+                    }
+                    try:
+                        shelf_motion.move_to(target, context)
+                        shelf_motion.wait_stopped(context)
+                    except Exception as exc:
+                        logger.warning(
+                            "SWEEP_AND_SCAN_SHELF segment %d/%d failed on shelf %s: %s",
+                            seg_idx + 1, segments, shelf_code, exc,
+                        )
+                        return {
+                            "status": "error",
+                            "type": "SCAN",
+                            "scan_status": "FAILED",
+                            "message": f"Shelf sweep failed at segment {seg_idx + 1}/{segments}: {exc}",
+                            "segments_completed": segments_completed,
+                            "reached_end": False,
+                            "scanned_items": list(seen_qrs.values()),
+                            "scanned_count": len(seen_qrs),
+                        }
+
+                self._report_sweep_progress(context, seg_idx + 1, segments, shelf)
+
+                if settle_sec > 0:
+                    time.sleep(settle_sec)
+
+                inspection = self._inspect_live_frame(
+                    save_raw_dir=dataset_dir if save_dataset else None,
+                    file_prefix=f"{shelf_code}_seg{seg_idx + 1}",
+                )
+                _process_inspection(inspection, seg_idx + 1)
+                segments_completed = seg_idx + 1
+            reached_end = segments_completed >= segments
+
+        scanned_items = list(seen_qrs.values())
+        context.set("scanned_items", scanned_items)
+        context.set("missing_qr_books", missing_qr_books)
+        context.set("tilted_books", tilted_books)
+        result = {
+            "status": "scanned",
+            "type": "SCAN",
+            "scan_status": "COMPLETED",
+            "scanned_items": scanned_items,
+            "scanned_count": len(scanned_items),
+            "missing_qr_books": missing_qr_books,
+            "missing_qr_count": len(missing_qr_books),
+            "tilted_books": tilted_books,
+            "tilted_count": len(tilted_books),
+            "segments_completed": segments_completed,
+            "reached_end": reached_end,
+            "duration_ms": int((time.monotonic() - started_at) * 1000),
+        }
+        context.set("last_scan", result)
+        return result
+
+    def _inspect_live_frame(
+        self,
+        save_raw_dir: Optional[str] = None,
+        file_prefix: str = "shelf",
+    ) -> Dict[str, Any]:
+        device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
+        parsed = urlparse(device)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9011
+        try:
+            with socket.create_connection((host, port), timeout=5.0) as conn:
+                conn.settimeout(12.0)
+                req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": True}
+                if save_raw_dir:
+                    req_payload["save_raw_dir"] = save_raw_dir
+                    req_payload["file_prefix"] = file_prefix
+                conn.sendall(json.dumps(req_payload).encode("utf-8") + b"\n")
+                chunks: list[bytes] = []
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+            raw = b"".join(chunks).decode("utf-8").strip()
+            data = json.loads(raw) if raw else {}
+            return data if isinstance(data, dict) else {"status": "error"}
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
+
+    def _upload_inventory_evidence(
+        self,
+        context: RobotContext,
+        shelf: Dict[str, Any],
+        image_base64: str,
+        tilted_books: list[Dict[str, Any]],
+        missing_qr_books: list[Dict[str, Any]],
+    ) -> None:
+        mqtt_transport = self.config.get("_mqtt_transport")
+        base_url = str(os.getenv("LIBOT_BACKEND_URL") or context.get("backend_base_url") or "").strip().rstrip("/")
+        if mqtt_transport is None or not base_url:
+            return
+        max_tilt = max((abs(float(b.get("tilt_angle_deg", 0.0))) for b in tilted_books), default=0.0)
+        body = {
+            "jobId": str(context.get("job_id") or context.get("task_id") or ""),
+            "executionId": str(context.get("execution_id") or ""),
+            "runtimeId": str(context.get("runtime_id") or "real"),
+            "shelfId": str(shelf.get("shelf_id") or ""),
+            "shelfCode": str(shelf.get("shelf_code") or shelf.get("shelf_name") or ""),
+            "observationId": str(uuid.uuid4()),
+            "confidence": 0.90,
+            "tiltDegrees": max_tilt,
+            "imageBase64": image_base64,
+            "missingQrCount": len(missing_qr_books),
+        }
+        try:
+            mqtt_transport.request_http("POST", f"{base_url}/api/workflow-data/inventory/evidence", body, timeout=10.0)
+        except Exception:
+            pass
+
+    def _report_sweep_progress(
+        self,
+        context: RobotContext,
+        segment_index: int,
+        segment_count: int,
+        shelf: Dict[str, Any],
+    ) -> None:
+        mqtt_transport = self.config.get("_mqtt_transport")
+        job_id = str(context.get("job_id") or context.get("task_id") or "")
+        execution_id = str(context.get("execution_id") or "")
+        if mqtt_transport is None or not job_id or not execution_id:
+            return
+        body = {
+            "jobId": job_id,
+            "executionId": execution_id,
+            "runtimeId": str(context.get("runtime_id") or "real"),
+            "status": "RUNNING",
+            "currentStepId": str(self.config.get("id") or "I50"),
+            "stepName": str(self.name or "SWEEP_AND_SCAN_SHELF"),
+            "stepType": "SCAN",
+            "result": {
+                "shelf_id": str(shelf.get("shelf_id") or ""),
+                "segment_index": segment_index,
+                "segment_count": segment_count,
+            },
+        }
+        try:
+            mqtt_transport.publish_event("job.execution.state", body, timeout=5.0)
+        except Exception:
+            pass
