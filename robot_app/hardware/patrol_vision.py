@@ -127,7 +127,8 @@ def detect_fallen_books_onnx(
     class_scores = preds[:, 4:]
     cls_ids = np.argmax(class_scores, axis=1)
     scores = class_scores[np.arange(preds.shape[0]), cls_ids]
-    mask = scores >= conf_thresh
+    # Class 0 is 'fallen_book'; ignore class 1 ('shelf_book') and any other class.
+    mask = (cls_ids == 0) & (scores >= conf_thresh)
     if not np.any(mask):
         return []
 
@@ -141,14 +142,15 @@ def detect_fallen_books_onnx(
     boxes = np.stack([x1, y1, x2, y2], axis=1)
 
     keep = _nms_xyxy(boxes, scores, iou_thresh=iou_thresh)
-    rgb_arr = np.asarray(img)
     results: List[Dict[str, Any]] = []
     for i in keep:
         bx1, by1, bx2, by2 = [int(round(v)) for v in boxes[i]]
         bw_i, bh_i = bx2 - bx1, by2 - by1
         if bw_i < 10 or bh_i < 10:
             continue
-        if not _is_on_floor_not_shelf(rgb_arr, bx1, by1, bw_i, bh_i, w, h):
+        # Geometric floor-plane check: center of fallen book must be in lower half of frame.
+        cy_norm = (by1 + bh_i / 2.0) / max(h, 1)
+        if cy_norm < 0.52:
             continue
         results.append({
             "label": "fallen_book",
@@ -156,35 +158,6 @@ def detect_fallen_books_onnx(
             "box": [bx1, by1, bw_i, bh_i],
         })
     return results
-
-
-def _is_on_floor_not_shelf(
-    rgb: Any,
-    bx: int,
-    by: int,
-    bw: int,
-    bh: int,
-    img_w: int,
-    img_h: int,
-) -> bool:
-    """Reject boxes above the floor horizon or resting on a red bookshelf rail."""
-    import numpy as np
-
-    cy_norm = (by + bh / 2.0) / max(img_h, 1)
-    bottom_norm = (by + bh) / max(img_h, 1)
-    if cy_norm < 0.52 or bottom_norm < 0.58:
-        return False
-
-    y1 = min(img_h - 1, by + bh)
-    y2 = min(img_h, by + bh + max(8, int(bh * 0.25)))
-    if y2 > y1:
-        strip = rgb[y1:y2, max(0, bx):min(img_w, bx + bw)].astype(np.int16)
-        if strip.size > 0:
-            r, g, b = strip[:, :, 0], strip[:, :, 1], strip[:, :, 2]
-            red_below = float(np.mean((r > 135) & ((r - g) > 55) & ((r - b) > 55)))
-            if red_below > 0.12:
-                return False
-    return True
 
 
 @dataclass(frozen=True)
