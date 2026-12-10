@@ -71,8 +71,12 @@ class _RosPatrolMonitorAdapter:
         return {"image_bytes": jpeg, "detections": [], "width": 1280, "height": 720}
 
     def check_avoided_obstacle(self) -> Optional[Dict[str, Any]]:
-        """Detect a forward low-lying obstacle while the robot is still moving (ignore side shelves)."""
-        state = self._ros_node.get_patrol_obstacle_state(threshold_m=0.55)
+        """Detect a forward low-lying obstacle while the robot is actually moving (range < max_range 0.5m)."""
+        twist = getattr(self._ros_node, "twist", {}) or {}
+        speed = math.hypot(float(twist.get("linearX", 0.0)), float(twist.get("linearY", 0.0)))
+        if speed < 0.04:
+            return None
+        state = self._ros_node.get_patrol_obstacle_state(threshold_m=0.38)
         blocked_dirs = state.get("blocked_directions") or []
         if "front" not in blocked_dirs:
             return None
