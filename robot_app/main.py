@@ -53,8 +53,9 @@ class _RosPatrolMonitorAdapter:
     def wait_for_clear(self, timeout_sec: float = 4.0) -> bool:
         deadline = time.monotonic() + max(0.2, float(timeout_sec))
         while time.monotonic() < deadline:
-            state = self._ros_node.get_patrol_obstacle_state()
-            if not state.get("blocked", False):
+            state = self._ros_node.get_patrol_obstacle_state(threshold_m=0.45)
+            blocked_dirs = state.get("blocked_directions") or []
+            if "front" not in blocked_dirs:
                 return True
             time.sleep(0.1)
         return False
@@ -70,21 +71,17 @@ class _RosPatrolMonitorAdapter:
         return {"image_bytes": jpeg, "detections": [], "width": 1280, "height": 720}
 
     def check_avoided_obstacle(self) -> Optional[Dict[str, Any]]:
-        """Detect a non-blocking obstacle in the corridor while the robot is still moving."""
-        state = self._ros_node.get_patrol_obstacle_state(threshold_m=0.70)
+        """Detect a forward low-lying obstacle while the robot is still moving (ignore side shelves)."""
+        state = self._ros_node.get_patrol_obstacle_state(threshold_m=0.55)
         blocked_dirs = state.get("blocked_directions") or []
-        if not blocked_dirs:
-            return None
-        # Only report forward/side obstacles encountered while moving.
-        corridor_dirs = [d for d in blocked_dirs if d in {"front", "left", "right"}]
-        if not corridor_dirs:
+        if "front" not in blocked_dirs:
             return None
         return {
             "detected": True,
             "sensor_sources": ["ultrasonic"],
             "pose": state.get("pose", {}),
-            "blocked_directions": corridor_dirs,
-            "message": f"Phát hiện vật cản tầm thấp ({', '.join(corridor_dirs)}) trên hành lang.",
+            "blocked_directions": ["front"],
+            "message": "Phát hiện vật cản phía trước trên hành lang.",
         }
 
     def capture_incident(self, target: Dict[str, Any]) -> Dict[str, Any]:

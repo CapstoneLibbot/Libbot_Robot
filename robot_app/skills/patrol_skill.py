@@ -12,7 +12,6 @@ from hardware.patrol_vision import (
     AsyncEvidenceQueue,
     FrameRingBuffer,
     SpatialLatch,
-    decode_qr_from_jpeg_crop,
     detect_fallen_books_onnx,
     estimate_object_pose,
     is_fallen_book_label,
@@ -38,8 +37,8 @@ class PatrolSkill(BaseSkill):
         battery_provider: Optional[Callable[[], Optional[float]]] = None,
         perception_provider: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
         temporary_wait_sec: float = 4.0,
-        fallen_book_threshold: float = 0.65,
-        fallen_book_consecutive_frames: int = 2,
+        fallen_book_threshold: float = 0.48,
+        fallen_book_consecutive_frames: int = 1,
         vision_poll_sec: float = 0.25,
     ) -> None:
         self._navigator = navigator
@@ -253,7 +252,7 @@ class PatrolSkill(BaseSkill):
             stop_watch.set()
             watcher.join(timeout=1.0)
 
-            # Persistent blocking obstacle: capture evidence and enqueue JSON report.
+            # Persistent blocking obstacle: capture evidence and classify (fallen book vs blocking obstacle).
             robot_pose = self._safe_pose()
             observed_at = datetime.now(timezone.utc).isoformat()
             evidence_id = str(uuid.uuid4())
@@ -281,10 +280,39 @@ class PatrolSkill(BaseSkill):
                 if sharp is not None:
                     image_bytes = sharp.jpeg_bytes
 
+            # Check if the blocking object in front of the robot is actually a fallen book.
+            fallen_hits: List[Dict[str, Any]] = []
+            perception = self._fetch_perception()
+            if isinstance(perception, dict):
+                fallen_hits = [
+                    d for d in (perception.get("detections") or [])
+                    if isinstance(d, dict)
+                    and is_fallen_book_label(d.get("label"))
+                    and float(d.get("confidence", 0.0)) >= 0.45
+                ]
+            if not fallen_hits and image_bytes:
+                try:
+                    fallen_hits = detect_fallen_books_onnx(image_bytes, conf_thresh=0.45)
+                except Exception:
+                    fallen_hits = []
+
+            if fallen_hits:
+                best_det = max(fallen_hits, key=lambda d: float(d.get("confidence", 0.0)))
+                obj_pose = estimate_object_pose(robot_pose, best_det.get("box"))
+                incident["category"] = "FALLEN_BOOK"
+                incident["object_label"] = best_det.get("label") or "fallen_book"
+                incident["confidence"] = round(float(best_det.get("confidence", 0.0)), 4)
+                incident["object_pose"] = obj_pose
+                incident["sensor_sources"] = ["camera"]
+                incident["reason"] = "Phát hiện sách rớt trên lối đi."
+                latch_pose = obj_pose or robot_pose
+            else:
+                latch_pose = incident.get("robot_pose")
+
             with obs_lock:
                 observations.append(dict(incident))
 
-            self._spatial_latch.try_latch(execution_id, "OBSTACLE_BLOCKING", incident.get("robot_pose"))
+            self._spatial_latch.try_latch(execution_id, incident["category"], latch_pose)
             evidence_queue.enqueue({
                 "job_id": job_id,
                 "runtime_id": runtime_id,
@@ -294,16 +322,17 @@ class PatrolSkill(BaseSkill):
                 "evidence_type": "OBSERVATION",
                 "endpoint_id": target.get("endpoint_id") if isinstance(target, dict) else None,
                 "endpoint_name": target.get("endpoint_name") if isinstance(target, dict) else None,
-                "category": "OBSTACLE_BLOCKING",
+                "category": incident["category"],
                 "severity": "HIGH",
                 "observed_at_utc": observed_at,
                 "image": image_bytes,
-                "message": incident.get("reason") or "Robot blocked by persistent obstacle.",
+                "message": incident.get("reason") or "Phát hiện vật cản chắn lối tuần tra.",
                 "notify_librarian": True,
+                "object_label": incident.get("object_label"),
+                "confidence": incident.get("confidence"),
                 "sensor_sources": incident.get("sensor_sources") or ["lidar"],
                 "robot_pose": incident.get("robot_pose"),
                 "object_pose": incident.get("object_pose"),
-                "qr_code": incident.get("qr_code"),
                 "observation_payload": dict(incident),
             })
             return {
@@ -388,7 +417,6 @@ class PatrolSkill(BaseSkill):
                         object_pose = estimate_object_pose(pose, bbox, frame_width=width, frame_height=height)
                         latch_pose = object_pose or pose
                         if self._spatial_latch.try_latch(execution_id, "FALLEN_BOOK", latch_pose):
-                            qr_code = decode_qr_from_jpeg_crop(frame_jpeg, bbox)
                             evidence_id = str(uuid.uuid4())
                             observed_at = datetime.now(timezone.utc).isoformat()
                             obs = {
@@ -397,7 +425,6 @@ class PatrolSkill(BaseSkill):
                                 "severity": "HIGH",
                                 "object_label": best_det.get("label"),
                                 "confidence": round(float(best_det.get("confidence", 0.0)), 4),
-                                "qr_code": qr_code,
                                 "robot_pose": pose,
                                 "object_pose": object_pose,
                                 "sensor_sources": ["camera"],
@@ -419,11 +446,10 @@ class PatrolSkill(BaseSkill):
                                 "severity": "HIGH",
                                 "observed_at_utc": observed_at,
                                 "image": frame_jpeg,
-                                "message": f"Phát hiện sách rớt trên lối đi ({best_det.get('label')}).",
+                                "message": "Phát hiện sách rớt trên lối đi.",
                                 "notify_librarian": True,
                                 "object_label": best_det.get("label"),
                                 "confidence": obs["confidence"],
-                                "qr_code": qr_code,
                                 "sensor_sources": ["camera"],
                                 "robot_pose": pose,
                                 "object_pose": object_pose,

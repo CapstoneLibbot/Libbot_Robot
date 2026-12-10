@@ -51,6 +51,7 @@ class CameraFrames:
         self._condition = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._fallen_thread: threading.Thread | None = None
         self._frame: Any = None
         self._jpeg: bytes | None = None
         self._sequence = 0
@@ -80,6 +81,9 @@ class CameraFrames:
                 return
             self._thread = threading.Thread(target=self._capture_loop, name="imx500-capture", daemon=True)
             self._thread.start()
+            if self._fallen_thread is None:
+                self._fallen_thread = threading.Thread(target=self._fallen_book_loop, name="imx500-fallen-book", daemon=True)
+                self._fallen_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -87,6 +91,8 @@ class CameraFrames:
             self._condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=5)
+        if self._fallen_thread is not None:
+            self._fallen_thread.join(timeout=5)
 
     def wait_for_frame(self, after_sequence: int = -1, timeout: float = 5.0) -> tuple[int, Any, bytes]:
         self.start()
@@ -379,19 +385,16 @@ class CameraFrames:
                             model_error = None
                         except Exception as exc:
                             model_error = f"IMX500 inference unavailable ({type(exc).__name__})."
-                    if self._sequence % 3 == 0:
-                        try:
-                            self._last_fallen_detections = detect_fallen_books_onnx(frame, conf_thresh=0.55)
-                        except Exception:
-                            self._last_fallen_detections = []
-                    if self._last_fallen_detections:
-                        detections.extend(self._last_fallen_detections)
                 finally:
                     request.release()
+                with self._condition:
+                    fallen_dets = list(self._last_fallen_detections)
+                if fallen_dets:
+                    detections.extend(fallen_dets)
                 pil_img = Image.fromarray(frame)
-                if self._last_fallen_detections:
+                if fallen_dets:
                     draw = ImageDraw.Draw(pil_img)
-                    for det in self._last_fallen_detections:
+                    for det in fallen_dets:
                         box = det.get("box") or []
                         if len(box) == 4:
                             bx, by, bw, bh = [int(v) for v in box]
@@ -423,6 +426,24 @@ class CameraFrames:
                     camera.close()
                 except Exception:
                     pass
+
+    def _fallen_book_loop(self) -> None:
+        last_seq = -1
+        while not self._stop.is_set():
+            with self._condition:
+                frame = self._frame
+                seq = self._sequence
+            if frame is None or seq == last_seq:
+                self._stop.wait(0.05)
+                continue
+            last_seq = seq
+            try:
+                dets = detect_fallen_books_onnx(frame, conf_thresh=0.45)
+            except Exception:
+                dets = []
+            with self._condition:
+                self._last_fallen_detections = dets
+            self._stop.wait(0.05)
 
     def _patrol_loop(self, generation: int) -> None:
         from hardware.roboflow_patrol import create_client, detect_leaning_book
