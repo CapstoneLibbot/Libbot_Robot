@@ -18,6 +18,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     ros-jazzy-launch-xml \
     ros-jazzy-slam-toolbox \
     ros-jazzy-robot-localization \
+    ros-jazzy-twist-mux \
     ros-jazzy-ros-gz \
     ros-jazzy-teleop-twist-keyboard \
     ros-jazzy-rviz2 \

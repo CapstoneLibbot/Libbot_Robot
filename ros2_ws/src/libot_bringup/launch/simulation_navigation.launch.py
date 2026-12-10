@@ -25,6 +25,9 @@ def generate_launch_description():
     foxglove_bridge = os.path.join(
         bringup_share, "launch", "foxglove_bridge.launch.py"
     )
+    twist_mux_params_file = os.path.join(
+        bringup_share, "config", "twist_mux.yaml"
+    )
     return LaunchDescription([
         DeclareLaunchArgument("map", default_value="/ros2_ws/maps/library_sim.yaml"),
         DeclareLaunchArgument("world", default_value=default_world),
@@ -67,6 +70,19 @@ def generate_launch_description():
                 "spawn_z": LaunchConfiguration("spawn_z"),
                 "spawn_yaw": LaunchConfiguration("spawn_yaw"),
             }.items(),
+        ),
+        Node(
+            package="twist_mux",
+            executable="twist_mux",
+            name="twist_mux",
+            output="screen",
+            respawn=True,
+            respawn_delay=3.0,
+            parameters=[
+                twist_mux_params_file,
+                {"use_sim_time": True},
+            ],
+            remappings=[("cmd_vel_out", "/cmd_vel")],
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(collision_monitor),

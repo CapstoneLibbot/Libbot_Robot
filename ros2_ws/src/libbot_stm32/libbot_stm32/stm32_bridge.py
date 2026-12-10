@@ -48,12 +48,80 @@ class STM32Bridge(Node):
         self.declare_parameter('port', '/dev/serial0')
         self.declare_parameter('baudrate', 115200)
         self.declare_parameter('cmd_vel_topic', '/cmd_vel_safe')
+        self.declare_parameter('publish_tf', True)
+        self.declare_parameter('odom_frame_id', 'odom')
+        self.declare_parameter('base_frame_id', 'base_footprint')
+        self.declare_parameter('imu_frame_id', 'imu_link')
+        self.declare_parameter('wheel_diameter_m', self.WHEEL_DIAMETER)
+        self.declare_parameter('encoder_cpr', self.ENCODER_CPR)
+        self.declare_parameter('wheel_base_m', self.WHEEL_BASE)
+        self.declare_parameter('track_width_m', self.TRACK_WIDTH)
+        self.declare_parameter('m1_sign', self.M1_SIGN)
+        self.declare_parameter('m2_sign', self.M2_SIGN)
+        self.declare_parameter('m3_sign', self.M3_SIGN)
+        self.declare_parameter('m4_sign', self.M4_SIGN)
+        self.declare_parameter('encoder_timeout_sec', self.ENCODER_TIMEOUT_SEC)
+        self.declare_parameter('encoder_packet_period_sec', self.ENCODER_PACKET_PERIOD_SEC)
+        self.declare_parameter('odom_max_wheel_speed_mps', self.ODOM_MAX_WHEEL_SPEED_MPS)
+        self.declare_parameter('encoder_jump_margin', self.ENCODER_JUMP_MARGIN)
+        self.declare_parameter('cmd_timeout_sec', self.CMD_TIMEOUT_SEC)
+        self.declare_parameter('max_vx_mps', self.STM32_MAX_VX_MPS)
+        self.declare_parameter('max_vy_mps', self.STM32_MAX_VY_MPS)
+        self.declare_parameter('max_wz_rad_s', self.STM32_MAX_WZ_RAD_S)
+        self.declare_parameter('odom_pose_cov_xy', 0.05)
+        self.declare_parameter('odom_pose_cov_yaw', 0.1)
+        self.declare_parameter('odom_twist_cov_xy', 0.05)
+        self.declare_parameter('odom_twist_cov_yaw', 0.1)
+        self.declare_parameter('serial_reconnect_interval_sec', 2.0)
+        self.declare_parameter('safety_sensor_mask', 15)
+        self.declare_parameter('safety_lock_wz', True)
+
         self.port = str(self.get_parameter('port').value)
         self.baudrate = int(self.get_parameter('baudrate').value)
         self.cmd_vel_topic = str(self.get_parameter('cmd_vel_topic').value)
+        self.publish_tf = bool(self.get_parameter('publish_tf').value)
+        self.odom_frame_id = str(self.get_parameter('odom_frame_id').value)
+        self.base_frame_id = str(self.get_parameter('base_frame_id').value)
+        self.imu_frame_id = str(self.get_parameter('imu_frame_id').value)
 
-        self.serial = serial.Serial(self.port, self.baudrate, timeout=0, write_timeout=0.1)
-        self.get_logger().info(f'Connected to STM32: {self.port} @ {self.baudrate}')
+        self.WHEEL_DIAMETER = float(self.get_parameter('wheel_diameter_m').value)
+        self.WHEEL_CIRCUMFERENCE = math.pi * self.WHEEL_DIAMETER
+        self.ENCODER_CPR = float(self.get_parameter('encoder_cpr').value)
+        self.WHEEL_BASE = float(self.get_parameter('wheel_base_m').value)
+        self.TRACK_WIDTH = float(self.get_parameter('track_width_m').value)
+        self.L = self.WHEEL_BASE / 2.0
+        self.W = self.TRACK_WIDTH / 2.0
+        self.L_PLUS_W = self.L + self.W
+        if self.WHEEL_DIAMETER <= 0.0 or self.ENCODER_CPR <= 0.0 or self.L_PLUS_W <= 0.0:
+            raise ValueError('Wheel diameter, encoder CPR, and L+W must be positive')
+
+        self.M1_SIGN = int(self.get_parameter('m1_sign').value)
+        self.M2_SIGN = int(self.get_parameter('m2_sign').value)
+        self.M3_SIGN = int(self.get_parameter('m3_sign').value)
+        self.M4_SIGN = int(self.get_parameter('m4_sign').value)
+        self.ENCODER_TIMEOUT_SEC = float(self.get_parameter('encoder_timeout_sec').value)
+        self.ENCODER_PACKET_PERIOD_SEC = float(self.get_parameter('encoder_packet_period_sec').value)
+        self.ODOM_MAX_WHEEL_SPEED_MPS = float(self.get_parameter('odom_max_wheel_speed_mps').value)
+        self.ENCODER_JUMP_MARGIN = float(self.get_parameter('encoder_jump_margin').value)
+        self.CMD_TIMEOUT_SEC = float(self.get_parameter('cmd_timeout_sec').value)
+        self.STM32_MAX_VX_MPS = float(self.get_parameter('max_vx_mps').value)
+        self.STM32_MAX_VY_MPS = float(self.get_parameter('max_vy_mps').value)
+        self.STM32_MAX_WZ_RAD_S = float(self.get_parameter('max_wz_rad_s').value)
+        self.odom_pose_cov_xy = float(self.get_parameter('odom_pose_cov_xy').value)
+        self.odom_pose_cov_yaw = float(self.get_parameter('odom_pose_cov_yaw').value)
+        self.odom_twist_cov_xy = float(self.get_parameter('odom_twist_cov_xy').value)
+        self.odom_twist_cov_yaw = float(self.get_parameter('odom_twist_cov_yaw').value)
+        self.serial_reconnect_interval_sec = float(
+            self.get_parameter('serial_reconnect_interval_sec').value
+        )
+        self.safety_sensor_mask = int(self.get_parameter('safety_sensor_mask').value)
+        if self.safety_sensor_mask < 0 or self.safety_sensor_mask > 0x0F:
+            raise ValueError('safety_sensor_mask must be in range 0..15')
+        self.safety_lock_wz = bool(self.get_parameter('safety_lock_wz').value)
+
+        self.serial = None
+        self.last_reconnect_attempt = 0.0
+        self._open_serial(initial=True)
 
         self.cmd_vel_sub = self.create_subscription(
             Twist, self.cmd_vel_topic, self.cmd_vel_callback, 10
@@ -104,10 +172,50 @@ class STM32Bridge(Node):
             f'STM32 bridge started: wheel={self.WHEEL_DIAMETER:.3f}m, '
             f'CPR={self.ENCODER_CPR:.0f}, wheelbase={self.WHEEL_BASE:.3f}m, '
             f'track={self.TRACK_WIDTH:.3f}m, L+W={self.L_PLUS_W:.3f}m, '
-            f'cmd_vel={self.cmd_vel_topic}'
+            f'cmd_vel={self.cmd_vel_topic}, publish_tf={self.publish_tf}'
         )
 
+    def _open_serial(self, initial=False):
+        self.last_reconnect_attempt = time.monotonic()
+        try:
+            self.serial = serial.Serial(self.port, self.baudrate, timeout=0, write_timeout=0.1)
+            self.rx_buffer.clear() if hasattr(self, 'rx_buffer') else None
+            self.get_logger().info(f'Connected to STM32: {self.port} @ {self.baudrate}')
+            self.send_safety_config()
+            return True
+        except (serial.SerialException, OSError) as exc:
+            self.serial = None
+            if initial:
+                raise
+            self.get_logger().warning(f'STM32 reconnect failed ({self.port}): {exc}')
+            return False
+
+    def _handle_serial_disconnect(self, reason):
+        if self.serial is not None:
+            try:
+                self.serial.close()
+            except Exception:
+                pass
+            self.serial = None
+        self.publish_status(f'UART_DISCONNECTED,{reason}')
+
+    def send_safety_config(self):
+        if self.serial is None or not self.serial.is_open:
+            return
+        cmd = f'SAFETY,{self.safety_sensor_mask},{1 if self.safety_lock_wz else 0}\n'
+        try:
+            data = cmd.encode('ascii')
+            written = self.serial.write(data)
+            if written != len(data):
+                self.get_logger().warning(f'UART short write on safety config: {written}/{len(data)}')
+                return
+            self.get_logger().info(f'TX UART: {cmd.strip()}')
+        except (serial.SerialException, OSError) as exc:
+            self.get_logger().warning(f'Failed to send STM32 safety config: {exc}')
+
     def send_velocity(self, vx, vy, wz):
+        if self.serial is None or not self.serial.is_open:
+            return
         requested = (vx, vy, wz)
         vx = max(-self.STM32_MAX_VX_MPS, min(self.STM32_MAX_VX_MPS, vx))
         vy = max(-self.STM32_MAX_VY_MPS, min(self.STM32_MAX_VY_MPS, vy))
@@ -141,6 +249,7 @@ class STM32Bridge(Node):
         except (serial.SerialException, OSError) as exc:
             self.get_logger().error(f'UART error: {exc}')
             self.publish_status(f'UART_TX_ERROR,{exc}')
+            self._handle_serial_disconnect(exc)
 
     def publish_status(self, status):
         message = String()
@@ -167,6 +276,10 @@ class STM32Bridge(Node):
             )
 
     def serial_callback(self):
+        if self.serial is None or not self.serial.is_open:
+            if time.monotonic() - self.last_reconnect_attempt >= self.serial_reconnect_interval_sec:
+                self._open_serial(initial=False)
+            return
         try:
             available = self.serial.in_waiting
             if not available:
@@ -200,6 +313,10 @@ class STM32Bridge(Node):
                 elif line.startswith('LiBot STM32 READY'):
                     self.get_logger().info(line)
                     self.publish_status('STM32_READY')
+                    self.send_safety_config()
+                elif line.startswith('OK,SAFETY,'):
+                    self.get_logger().info(f'STM32 safety config acknowledged: {line}')
+                    self.publish_status(f'ACK,{line[3:]}')
                 elif line == 'OK,VEL':
                     self.publish_status('ACK,VEL')
                     now = time.monotonic()
@@ -215,6 +332,7 @@ class STM32Bridge(Node):
             if time.monotonic() - self.last_serial_error_logged > 2.0:
                 self.get_logger().error(f'UART read error: {exc}')
                 self.last_serial_error_logged = time.monotonic()
+            self._handle_serial_disconnect(exc)
 
     def process_motor_diagnostics(self, line):
         try:
@@ -302,7 +420,7 @@ class STM32Bridge(Node):
         )
         msg = Imu()
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'imu_link'
+        msg.header.frame_id = self.imu_frame_id
         msg.orientation.w = qw
         msg.orientation.x = qx
         msg.orientation.y = qy
@@ -483,8 +601,8 @@ class STM32Bridge(Node):
         qw = math.cos(self.theta / 2.0)
         odom = Odometry()
         odom.header.stamp = now.to_msg()
-        odom.header.frame_id = 'odom'
-        odom.child_frame_id = 'base_footprint'
+        odom.header.frame_id = self.odom_frame_id
+        odom.child_frame_id = self.base_frame_id
         odom.pose.pose.position.x = self.x
         odom.pose.pose.position.y = self.y
         odom.pose.pose.position.z = 0.0
@@ -494,40 +612,40 @@ class STM32Bridge(Node):
         odom.twist.twist.linear.y = self.odom_vy
         odom.twist.twist.angular.z = self.odom_wz
 
-        # Placeholder covariances: tune using measurements; planar robot.
         odom.pose.covariance = [0.0] * 36
-        odom.pose.covariance[0] = 0.05
-        odom.pose.covariance[7] = 0.05
+        odom.pose.covariance[0] = self.odom_pose_cov_xy
+        odom.pose.covariance[7] = self.odom_pose_cov_xy
         odom.pose.covariance[14] = 1e6
         odom.pose.covariance[21] = 1e6
         odom.pose.covariance[28] = 1e6
-        odom.pose.covariance[35] = 0.1
+        odom.pose.covariance[35] = self.odom_pose_cov_yaw
         odom.twist.covariance = [0.0] * 36
-        odom.twist.covariance[0] = 0.05
-        odom.twist.covariance[7] = 0.05
+        odom.twist.covariance[0] = self.odom_twist_cov_xy
+        odom.twist.covariance[7] = self.odom_twist_cov_xy
         odom.twist.covariance[14] = 1e6
         odom.twist.covariance[21] = 1e6
         odom.twist.covariance[28] = 1e6
-        odom.twist.covariance[35] = 0.1
+        odom.twist.covariance[35] = self.odom_twist_cov_yaw
         self.odom_pub.publish(odom)
 
-        tf = TransformStamped()
-        tf.header.stamp = now.to_msg()
-        tf.header.frame_id = 'odom'
-        tf.child_frame_id = 'base_footprint'
-        tf.transform.translation.x = self.x
-        tf.transform.translation.y = self.y
-        tf.transform.translation.z = 0.0
-        tf.transform.rotation.z = qz
-        tf.transform.rotation.w = qw
-        self.tf_broadcaster.sendTransform(tf)
+        if self.publish_tf:
+            tf = TransformStamped()
+            tf.header.stamp = now.to_msg()
+            tf.header.frame_id = self.odom_frame_id
+            tf.child_frame_id = self.base_frame_id
+            tf.transform.translation.x = self.x
+            tf.transform.translation.y = self.y
+            tf.transform.translation.z = 0.0
+            tf.transform.rotation.z = qz
+            tf.transform.rotation.w = qw
+            self.tf_broadcaster.sendTransform(tf)
 
     def shutdown(self):
         try:
             self.send_velocity(0.0, 0.0, 0.0)
         except Exception:
             pass
-        if self.serial.is_open:
+        if self.serial is not None and self.serial.is_open:
             self.serial.close()
 
 

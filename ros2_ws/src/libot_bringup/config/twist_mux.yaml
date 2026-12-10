@@ -1,0 +1,20 @@
+twist_mux:
+  ros__parameters:
+    use_stamped: false
+    topics:
+      stop:
+        topic: /cmd_vel_stop
+        timeout: 0.2
+        priority: 255
+      manual:
+        topic: /cmd_vel_manual
+        timeout: 0.5
+        priority: 100
+      shelf:
+        topic: /cmd_vel_shelf
+        timeout: 0.5
+        priority: 50
+      navigation:
+        topic: /cmd_vel_nav_smoothed
+        timeout: 0.5
+        priority: 10

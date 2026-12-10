@@ -1,0 +1,40 @@
+stm32_bridge:
+  ros__parameters:
+    port: /dev/serial0
+    baudrate: 115200
+    cmd_vel_topic: /cmd_vel_safe
+    publish_tf: false
+    odom_frame_id: odom
+    base_frame_id: base_footprint
+    imu_frame_id: imu_link
+
+    # Mechanical & encoder calibration (verify on physical robot)
+    wheel_diameter_m: 0.06
+    encoder_cpr: 1980.0
+    wheel_base_m: 0.29
+    track_width_m: 0.30
+    m1_sign: 1
+    m2_sign: -1
+    m3_sign: 1
+    m4_sign: -1
+
+    # Watchdogs & safety limits
+    encoder_timeout_sec: 0.30
+    encoder_packet_period_sec: 0.02
+    odom_max_wheel_speed_mps: 0.40
+    encoder_jump_margin: 1.5
+    cmd_timeout_sec: 0.50
+    max_vx_mps: 1.0
+    max_vy_mps: 1.0
+    max_wz_rad_s: 3.0
+    serial_reconnect_interval_sec: 2.0
+    # Ultrasonic MCU safety: mask bits 1=F, 2=L, 4=R, 8=B (15=all);
+    # keep safety_lock_wz=false so collision_monitor/ExpiringRangeLayer handles rotation.
+    safety_sensor_mask: 15
+    safety_lock_wz: false
+
+    # Planar odometry covariances for EKF fusion
+    odom_pose_cov_xy: 0.05
+    odom_pose_cov_yaw: 0.10
+    odom_twist_cov_xy: 0.05
+    odom_twist_cov_yaw: 0.10

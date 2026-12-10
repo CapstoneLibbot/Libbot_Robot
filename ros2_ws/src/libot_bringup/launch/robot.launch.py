@@ -6,8 +6,9 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -29,9 +30,15 @@ def generate_launch_description():
         "foxglove_bridge.launch.py",
     )
 
+    bringup_share = get_package_share_directory("libot_bringup")
+    stm32_params_file = os.path.join(bringup_share, "config", "stm32_bridge.yaml")
+    ekf_params_file = os.path.join(bringup_share, "config", "ekf.yaml")
+    twist_mux_params_file = os.path.join(bringup_share, "config", "twist_mux.yaml")
+
     lidar_port = LaunchConfiguration("lidar_port")
     stm32_port = LaunchConfiguration("stm32_port")
     use_sim_time = LaunchConfiguration("use_sim_time")
+    use_ekf = LaunchConfiguration("use_ekf")
     start_workflow_app = LaunchConfiguration("start_workflow_app")
     robot_app_path = LaunchConfiguration("robot_app_path")
     start_foxglove_bridge = LaunchConfiguration("start_foxglove_bridge")
@@ -51,6 +58,11 @@ def generate_launch_description():
             "use_sim_time",
             default_value="false",
             description="Use the simulation clock",
+        ),
+        DeclareLaunchArgument(
+            "use_ekf",
+            default_value="true",
+            description="Fuse /odom and /imu/data via robot_localization EKF",
         ),
         DeclareLaunchArgument(
             "start_workflow_app",
@@ -105,18 +117,53 @@ def generate_launch_description():
             condition=IfCondition(start_foxglove_bridge),
         ),
         Node(
+            package="twist_mux",
+            executable="twist_mux",
+            name="twist_mux",
+            output="screen",
+            respawn=True,
+            respawn_delay=3.0,
+            parameters=[
+                twist_mux_params_file,
+                {"use_sim_time": use_sim_time},
+            ],
+            remappings=[("cmd_vel_out", "/cmd_vel")],
+        ),
+        Node(
             package="libbot_stm32",
             executable="stm32_bridge",
             name="stm32_bridge",
             output="screen",
             respawn=True,
             respawn_delay=3.0,
-            parameters=[{
-                "port": stm32_port,
-                "baudrate": 115200,
-                "cmd_vel_topic": "/cmd_vel_safe",
-                "use_sim_time": use_sim_time,
-            }],
+            parameters=[
+                stm32_params_file,
+                {
+                    "port": stm32_port,
+                    "baudrate": 115200,
+                    "cmd_vel_topic": "/cmd_vel_safe",
+                    "publish_tf": ParameterValue(
+                        PythonExpression([
+                            "'false' if '", use_ekf, "'.lower() == 'true' else 'true'"
+                        ]),
+                        value_type=bool,
+                    ),
+                    "use_sim_time": use_sim_time,
+                },
+            ],
+        ),
+        Node(
+            package="robot_localization",
+            executable="ekf_node",
+            name="ekf_filter_node",
+            output="screen",
+            respawn=True,
+            respawn_delay=3.0,
+            parameters=[
+                ekf_params_file,
+                {"use_sim_time": use_sim_time},
+            ],
+            condition=IfCondition(use_ekf),
         ),
         ExecuteProcess(
             cmd=[sys.executable, robot_app_path],

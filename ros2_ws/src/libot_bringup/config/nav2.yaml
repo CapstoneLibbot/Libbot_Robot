@@ -210,7 +210,7 @@ local_costmap:
       width: 3
       height: 3
       resolution: 0.05
-      footprint: '[[0.165, 0.1825], [0.165, -0.1825], [-0.165, -0.1825], [-0.165, 0.1825]]'
+      footprint: '[[0.175, 0.165], [0.175, -0.165], [-0.175, -0.165], [-0.175, 0.165]]'
       footprint_padding: 0.015
       plugins:
       - obstacle_layer
@@ -266,7 +266,7 @@ global_costmap:
       robot_base_frame: base_footprint
       resolution: 0.05
       track_unknown_space: true
-      footprint: '[[0.165, 0.1825], [0.165, -0.1825], [-0.165, -0.1825], [-0.165, 0.1825]]'
+      footprint: '[[0.175, 0.165], [0.175, -0.165], [-0.175, -0.165], [-0.175, 0.165]]'
       footprint_padding: 0.015
       plugins:
       - static_layer

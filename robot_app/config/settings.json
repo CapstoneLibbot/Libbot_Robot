@@ -38,7 +38,7 @@
       "shelf_adjust_speed_mps": 0.05,
       "shelf_adjust_max_travel_m": 0.60,
       "shelf_adjust_timeout_sec": 30,
-      "shelf_robot_footprint_m": [[0.165, 0.1825], [0.165, -0.1825], [-0.165, -0.1825], [-0.165, 0.1825]]
+      "shelf_robot_footprint_m": [[0.175, 0.165], [0.175, -0.165], [-0.175, -0.165], [-0.175, 0.165]]
     },
     "scanner": {
       "enabled": true,

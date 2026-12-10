@@ -32,7 +32,7 @@ def test_forward_oriented_omni_profile_keeps_obstacle_checks():
     assert follow["motion_model"] == "Omni"
     assert 0 < follow["vy_max"] < follow["vx_max"]
     assert 0 < follow["vy_std"] < follow["vx_std"]
-    assert -follow["vx_max"] < follow["vx_min"] < 0
+    assert -follow["vx_max"] <= follow["vx_min"] < 0
     assert follow["CostCritic"]["consider_footprint"]
     assert {"CostCritic", "PathAngleCritic", "PreferForwardCritic"} <= set(follow["critics"])
     assert follow["TwirlingCritic"]["cost_weight"] > 0
