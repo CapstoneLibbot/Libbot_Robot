@@ -17,7 +17,6 @@ class InventoryDetectionReporter:
         scanner_device: str,
         backend_base_url: str,
         job_id: str,
-        execution_id: str,
         shelf_id: str,
         shelf_code: str,
         threshold: float = 0.70,
@@ -26,7 +25,6 @@ class InventoryDetectionReporter:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.backend_base_url = backend_base_url.rstrip("/")
         self.job_id = job_id
-        self.execution_id = execution_id
         self.shelf_id = shelf_id
         self.shelf_code = shelf_code
         self.threshold = threshold
@@ -41,8 +39,8 @@ class InventoryDetectionReporter:
         self._finished_result: Optional[Dict[str, Any]] = None
 
     def start(self) -> bool:
-        if not all((self.backend_base_url, self.job_id, self.execution_id, self.shelf_id)):
-            self._record_error("Inventory evidence upload requires backend, job, execution, and shelf identifiers.")
+        if not all((self.backend_base_url, self.job_id, self.shelf_id)):
+            self._record_error("Inventory evidence upload requires backend, job and shelf identifiers.")
             return False
         try:
             result = self.scanner.patrol_command("patrol_begin", threshold=self.threshold)
@@ -93,7 +91,6 @@ class InventoryDetectionReporter:
                 self._post("inventory/visual-checks", {
                     "jobId": self.job_id,
                     "runtimeId": "real",
-                    "executionId": self.execution_id,
                     "shelfId": self.shelf_id,
                     "shelfCode": self.shelf_code,
                     "status": status,
@@ -130,7 +127,6 @@ class InventoryDetectionReporter:
                 payload = {
                     "jobId": self.job_id,
                     "runtimeId": "real",
-                    "executionId": self.execution_id,
                     "shelfId": self.shelf_id,
                     "shelfCode": self.shelf_code,
                     "observationId": detection.get("observation_id"),

@@ -34,7 +34,7 @@ class FakeGateway:
 def make_monitor(gateway):
     m = PatrolObstacleMonitor(
         scanner_device="", backend_base_url="", job_id="j", runtime_id="real",
-        execution_id="e", path_id="p", waypoint={}, runtime_gateway=gateway,
+        path_id="p", waypoint={}, runtime_gateway=gateway,
         on_blocked=lambda: True,
     )
     m.BLOCKED_AFTER_SEC = 0.15

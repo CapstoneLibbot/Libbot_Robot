@@ -15,14 +15,12 @@ class PatrolEvidenceUploader:
         backend_base_url: str,
         job_id: str,
         runtime_id: str,
-        execution_id: str,
         timeout_sec: float = 12.0,
         media_token_provider: Optional[Callable[[], str]] = None,
     ):
         self.backend_base_url = backend_base_url.rstrip("/")
         self.job_id = job_id
         self.runtime_id = runtime_id
-        self.execution_id = execution_id
         self.timeout_sec = max(float(timeout_sec), 1.0)
         self.media_token_provider = media_token_provider
 
@@ -46,14 +44,13 @@ class PatrolEvidenceUploader:
         robot_pose: Optional[Dict[str, Any]] = None,
         classification_error: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not self.backend_base_url or not self.job_id or not self.execution_id:
-            raise ValueError("Patrol evidence requires backend, job and execution identifiers.")
+        if not self.backend_base_url or not self.job_id:
+            raise ValueError("Patrol evidence requires backend and job identifiers.")
 
         upload_status = "UPLOADED" if image is not None else "FAILED"
         metadata = {
             "jobId": self.job_id,
             "runtimeId": self.runtime_id,
-            "executionId": self.execution_id,
             "pathId": path_id,
             "evidenceId": evidence_id,
             "evidenceType": evidence_type,

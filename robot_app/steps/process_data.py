@@ -83,7 +83,7 @@ class ProcessDataStep(BaseStep):
                     data = self._json_request(
                         f"{base_url}/api/book-guidance/feedback",
                         method="POST",
-                        body={"taskId": payload.get("task_id"), "rating": int(payload.get("rating"))},
+                        body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
                     )
             elif self.operation == "SEARCH_FACILITY":
                 self._require_base_url(base_url)
@@ -103,7 +103,7 @@ class ProcessDataStep(BaseStep):
                     data = self._json_request(
                         f"{base_url}/api/facility-guidance/feedback",
                         method="POST",
-                        body={"taskId": payload.get("task_id"), "rating": int(payload.get("rating"))},
+                        body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
                     )
             elif self.operation == "RECORD_INVENTORY":
                 self._require_base_url(base_url)
@@ -230,8 +230,7 @@ class ProcessDataStep(BaseStep):
         context: RobotContext,
     ) -> Dict[str, Any]:
         values = payload if isinstance(payload, dict) else {}
-        job_id = str(values.get("job_id") or context.get("job_id") or context.get("task_id") or "")
-        execution_id = str(values.get("execution_id") or context.get("execution_id") or "")
+        job_id = str(values.get("job_id") or context.get("job_id") or "")
         path_id = str(values.get("path_id") or "")
         endpoint_id = str(values.get("endpoint_id") or "")
         endpoint_name = str(values.get("endpoint_name") or "")
@@ -243,7 +242,6 @@ class ProcessDataStep(BaseStep):
                 method="POST",
                 body={
                     "jobId": job_id,
-                    "executionId": execution_id,
                     "pathId": path_id,
                     "evidenceId": evidence_id,
                     "endpointId": endpoint_id,
@@ -276,7 +274,7 @@ class ProcessDataStep(BaseStep):
             message = str(move_status or "Robot did not reach the endpoint.")
 
         uploader = PatrolEvidenceUploader(
-            base_url, job_id, runtime_id, execution_id, timeout_sec=self.timeout_sec,
+            base_url, job_id, runtime_id, timeout_sec=self.timeout_sec,
             media_token_provider=(self.mqtt_transport.media_access_token if self.mqtt_transport is not None else None),
         )
         upload = uploader.upload_and_record(
@@ -326,9 +324,8 @@ class ProcessDataStep(BaseStep):
     def _idempotency_key(self, payload: Dict[str, Any], context: RobotContext) -> str:
         canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         fingerprint = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
-        execution_id = str(context.get("execution_id") or "legacy")
         job_id = str(context.get("job_id") or "job")
-        return f"{job_id}:{execution_id}:{self.operation}:{fingerprint}"
+        return f"{job_id}:{self.operation}:{fingerprint}"
 
     def _resolve_backend_base_url(self, context: RobotContext) -> str:
         # The API request host may be `localhost`, which refers to the robot

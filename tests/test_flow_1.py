@@ -66,8 +66,7 @@ class FlowOneEngineTests(unittest.TestCase):
     def test_start_workflow_is_asynchronous_and_queryable(self):
         response = self.engine.handle_request({
             "command": "start_workflow",
-            "execution_id": "flow-1",
-            "task_id": "task-1",
+            "job_id": "flow-1",
             "initial_context": {"query": "robotics"},
             "steps": [
                 {
@@ -86,7 +85,7 @@ class FlowOneEngineTests(unittest.TestCase):
         deadline = time.monotonic() + 1
         execution = None
         while time.monotonic() < deadline:
-            execution = self.engine.handle_request({"command": "get_execution", "execution_id": "flow-1"})
+            execution = self.engine.handle_request({"command": "get_execution", "job_id": "flow-1"})
             if execution["execution"]["status"] == "completed":
                 break
             time.sleep(0.01)
@@ -101,8 +100,7 @@ class FlowOneEngineTests(unittest.TestCase):
     def test_book_selected_event_is_routed_to_execution_and_assigned_book(self):
         response = self.engine.handle_request({
             "command": "start_workflow",
-            "execution_id": "book-flow-1",
-            "task_id": "book-task-1",
+            "job_id": "book-flow-1",
             "initial_context": {"book_id": "book-123"},
             "steps": [{
                 "id": "S30",
@@ -118,14 +116,14 @@ class FlowOneEngineTests(unittest.TestCase):
 
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
-            execution = self.engine.handle_request({"command": "get_execution", "execution_id": "book-flow-1"})
+            execution = self.engine.handle_request({"command": "get_execution", "job_id": "book-flow-1"})
             if execution["execution"].get("expectedEventType") == "BOOK_SELECTED":
                 break
             time.sleep(0.01)
 
         wrong_execution = self.engine.handle_request({
             "command": "submit_event",
-            "execution_id": "another-flow",
+            "job_id": "another-flow",
             "event_type": "BOOK_SELECTED",
             "data": {"selected_book_id": "book-123"},
         })
@@ -133,7 +131,7 @@ class FlowOneEngineTests(unittest.TestCase):
 
         wrong_book = self.engine.handle_request({
             "command": "submit_event",
-            "execution_id": "book-flow-1",
+            "job_id": "book-flow-1",
             "event_type": "BOOK_SELECTED",
             "data": {"selected_book_id": "book-456"},
         })
@@ -141,7 +139,7 @@ class FlowOneEngineTests(unittest.TestCase):
 
         selected = self.engine.handle_request({
             "command": "submit_event",
-            "execution_id": "book-flow-1",
+            "job_id": "book-flow-1",
             "event_type": "BOOK_SELECTED",
             "data": {"selected_book_id": "book-123"},
         })
@@ -150,7 +148,7 @@ class FlowOneEngineTests(unittest.TestCase):
     def test_end_step_is_supported(self):
         response = self.engine.handle_request({
             "command": "run_step",
-            "step": {"type": "END", "name": "END", "result_status": "SUCCEEDED", "output": {"task": "${task_id}"}},
+            "step": {"type": "END", "name": "END", "result_status": "SUCCEEDED", "output": {"task": "${job_id}"}},
         })
         self.assertEqual("SUCCEEDED", response["result"]["workflow_status"])
 

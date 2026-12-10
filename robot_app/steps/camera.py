@@ -132,9 +132,8 @@ class CaptureImageStep(BaseStep):
             or context.get("backend_base_url")
             or os.getenv("LIBOT_BACKEND_URL", "")
         ).strip()
-        job_id = str(context.get("job_id") or context.get("task_id") or "").strip()
-        execution_id = str(context.get("execution_id") or "").strip()
-        if base_url and job_id and execution_id:
+        job_id = str(context.get("job_id") or "").strip()
+        if base_url and job_id:
             try:
                 from hardware.patrol_evidence import PatrolEvidenceUploader
 
@@ -143,7 +142,6 @@ class CaptureImageStep(BaseStep):
                     base_url,
                     job_id,
                     runtime_id,
-                    execution_id,
                     media_token_provider=(mqtt_transport.media_access_token if mqtt_transport is not None else None),
                 )
                 evidence_id = str(uuid.uuid4())

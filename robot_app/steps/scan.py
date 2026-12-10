@@ -110,8 +110,7 @@ class ScanStep(BaseStep):
             or context.get("backend_base_url")
             or ""
         ).strip().rstrip("/")
-        job_id = str(context.get("job_id") or context.get("task_id") or "")
-        execution_id = str(context.get("execution_id") or job_id)
+        job_id = str(context.get("job_id") or "")
         try:
             threshold = float(detector.get("threshold", 0.70))
         except (TypeError, ValueError):
@@ -121,7 +120,6 @@ class ScanStep(BaseStep):
             scanner_device=str(detector.get("device") or self.config.get("device") or ""),
             backend_base_url=backend_base_url,
             job_id=job_id,
-            execution_id=execution_id,
             shelf_id=shelf_id,
             shelf_code=str(shelf.get("shelf_code") or shelf.get("shelf_name") or shelf_id),
             threshold=threshold,
@@ -615,8 +613,7 @@ class ScanStep(BaseStep):
             return
         max_tilt = max((abs(float(b.get("tilt_angle_deg", 0.0))) for b in tilted_books), default=0.0)
         body = {
-            "jobId": str(context.get("job_id") or context.get("task_id") or ""),
-            "executionId": str(context.get("execution_id") or ""),
+            "jobId": str(context.get("job_id") or ""),
             "runtimeId": str(context.get("runtime_id") or "real"),
             "shelfId": str(shelf.get("shelf_id") or ""),
             "shelfCode": str(shelf.get("shelf_code") or shelf.get("shelf_name") or ""),
@@ -639,13 +636,11 @@ class ScanStep(BaseStep):
         shelf: Dict[str, Any],
     ) -> None:
         mqtt_transport = self.config.get("_mqtt_transport")
-        job_id = str(context.get("job_id") or context.get("task_id") or "")
-        execution_id = str(context.get("execution_id") or "")
-        if mqtt_transport is None or not job_id or not execution_id:
+        job_id = str(context.get("job_id") or "")
+        if mqtt_transport is None or not job_id:
             return
         body = {
             "jobId": job_id,
-            "executionId": execution_id,
             "runtimeId": str(context.get("runtime_id") or "real"),
             "status": "RUNNING",
             "currentStepId": str(self.config.get("id") or "I50"),

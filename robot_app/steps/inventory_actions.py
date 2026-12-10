@@ -35,10 +35,9 @@ class InventoryActionClient:
     ) -> Dict[str, Any]:
         if not backend_base_url:
             raise ValueError("backend_base_url is required for this inventory PROCESS_DATA action.")
-        job_id = payload.get("job_id") or context.get("job_id") or context.get("task_id")
-        execution_id = context.get("execution_id") or job_id
-        if not job_id or not execution_id:
-            raise ValueError("job_id and execution_id are required for inventory actions.")
+        job_id = payload.get("job_id") or context.get("job_id")
+        if not job_id:
+            raise ValueError("job_id is required for inventory actions.")
 
         response = self._json_request(
             f"{backend_base_url.rstrip('/')}/api/workflow-data/inventory/actions",
@@ -46,7 +45,6 @@ class InventoryActionClient:
             body={
                 "jobId": job_id,
                 "runtimeId": runtime_id,
-                "executionId": execution_id,
                 "action": action,
                 "payload": payload,
                 "idempotencyKey": self._idempotency_key(payload, context),

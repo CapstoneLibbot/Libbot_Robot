@@ -1,7 +1,18 @@
 import time
+import json
 
 from core.context import RobotContext
 from core.workflow_engine import WorkflowEngine
+
+
+def test_idle_wait_exposes_failed_result_without_claiming_success():
+    engine = WorkflowEngine({"runtime": {"id": "real"}})
+    engine.executions["job-1"] = {"status": "running", "runtime_id": "real"}
+    result = {"status": "error", "error": "step failed"}
+
+    assert engine._prepare_for_next_task_wait("job-1", result) is not None
+    assert engine.executions["job-1"]["status"] == "failed"
+    assert engine.executions["job-1"]["result"] == result
 from hardware.barcode_scanner import BarcodeScanner
 from steps.end import EndStep
 from steps.scan import ScanStep
@@ -13,6 +24,95 @@ def test_end_step_respects_failed_status():
 
     assert result["workflow_status"] == "FAILED"
     assert result["status"] == "failed"
+
+
+def test_job_id_protocol_accepts_sequence_steps_and_reports_job(monkeypatch):
+    monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
+    reported = []
+    engine._report_completion = lambda job_id, result: reported.append((job_id, result)) or True
+    response = engine.handle_request({
+        "command": "start_workflow", "job_id": "job-new", "initial_context": {"runtime_id": "sim"},
+        "steps": [
+            {"sequence": "1", "type": "WAIT", "params": {"wait_for": "DURATION", "seconds": 0},
+             "output_mapping": {}, "transitions": {"on_success": "2", "on_error": "4"}, "policy": {}},
+            {"sequence": "2", "type": "END", "params": {"result_status": "SUCCEEDED"},
+             "output_mapping": {}, "transitions": {}, "policy": {}},
+            {"sequence": "4", "type": "END", "params": {"result_status": "FAILED"},
+             "output_mapping": {}, "transitions": {}, "policy": {}},
+        ],
+    })
+    assert response == {"status": "accepted", "job_id": "job-new"}
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not reported:
+        time.sleep(0.01)
+    assert reported and reported[0][0] == "job-new"
+    assert reported[0][1]["status"] == "ok"
+    assert engine.handle_request({"command": "get_execution", "job_id": "job-new"})["job_id"] == "job-new"
+
+
+def test_guidance_rejects_legacy_id_steps():
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
+    legacy = [{"id": "S1", "type": "END", "params": {}, "output_mapping": {}, "transitions": {}, "policy": {}}]
+    current_request = engine.handle_request({"command": "start_workflow", "job_id": "job", "initial_context": {"workflow_type": "SEARCH_AND_GUIDE_TO_BOOK"}, "steps": legacy})
+    old_request = engine.handle_request({"command": "start_workflow", "execution_id": "run", "task_id": "job",
+        "initial_context": {"workflow_type": "SEARCH_AND_GUIDE_TO_BOOK"}, "steps": legacy})
+    assert current_request["status"] == "error"
+    assert old_request["status"] == "error"
+    assert "sequence" in current_request["message"]
+
+
+def test_job_id_protocol_routes_step_failure_to_four(monkeypatch):
+    monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
+    visited = []
+    reported = []
+
+    def execute(step):
+        visited.append(step["id"])
+        failed = step["id"] in {"1", "4"}
+        return {"step_id": step["id"], "step": step["name"], "step_type": step["type"],
+                "status": "FAILED" if failed else "SUCCEEDED",
+                "result": {"status": "failed" if failed else "ok", "workflow_status": "FAILED" if failed else "SUCCEEDED"}}
+
+    engine.execute_step = execute
+    engine._report_completion = lambda job_id, result: reported.append((job_id, result)) or True
+    def step(sequence, step_type, transitions):
+        return {"sequence": sequence, "type": step_type, "params": {}, "output_mapping": {},
+                "transitions": transitions, "policy": {}}
+    response = engine.handle_request({"command": "start_workflow", "job_id": "failed-job",
+        "initial_context": {"runtime_id": "sim"}, "steps": [
+            step("1", "MOVE", {"on_success": "2", "on_error": "4"}),
+            step("2", "NOTIFY", {"on_success": "3", "on_error": "4"}),
+            step("3", "END", {}), step("4", "END", {})]})
+    assert response["status"] == "accepted"
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not reported:
+        time.sleep(0.01)
+    assert visited == ["1", "4"]
+    assert reported[0][1]["status"] == "error"
+
+
+def test_job_id_protocol_callbacks_do_not_send_execution_id(monkeypatch):
+    monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
+    engine = WorkflowEngine({"runtime": {"id": "sim"}})
+    engine.context.set("backend_base_url", "http://backend")
+    engine.executions["job-id"] = {"job_id": "job-id", "runtime_id": "sim"}
+    sent = []
+
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return None
+
+    def urlopen(request, **_kwargs):
+        sent.append((request.full_url, json.loads(request.data)))
+        return Response()
+
+    monkeypatch.setattr("core.workflow_engine.request.urlopen", urlopen)
+    engine._publish_execution("job-id", "STEP_COMPLETED")
+    assert engine._report_completion("job-id", {"status": "ok"})
+    assert len(sent) == 2
+    assert all("/api/jobs/job-id/" in url and "executionId" not in body for url, body in sent)
 
 
 def test_sim_scan_uses_fixture_queue_and_never_opens_physical_scanner(monkeypatch):
@@ -140,8 +240,7 @@ def test_execution_publishes_waiting_step_type_and_completes(monkeypatch):
 
     response = engine.handle_request({
         "command": "start_workflow",
-        "execution_id": "test-execution",
-        "task_id": "test-job",
+        "job_id": "test-execution",
         "runtime_id": "sim",
         "initial_context": {"runtime_id": "sim"},
         "steps": [
@@ -171,7 +270,7 @@ def test_execution_publishes_waiting_step_type_and_completes(monkeypatch):
 
     event_response = engine.handle_request({
         "command": "submit_event",
-        "execution_id": "test-execution",
+        "job_id": "test-execution",
         "event_type": "CONFIRM",
         "data": {"value": "CONTINUE"},
     })
@@ -192,8 +291,7 @@ def test_cancel_interrupts_wait_and_reports_cancelled(monkeypatch):
     engine._publish_execution = lambda *_args, **_kwargs: None
     response = engine.handle_request({
         "command": "start_workflow",
-        "execution_id": "cancel-execution",
-        "task_id": "cancel-job",
+        "job_id": "cancel-execution",
         "runtime_id": "sim",
         "initial_context": {"runtime_id": "sim"},
         "steps": [{
@@ -210,7 +308,7 @@ def test_cancel_interrupts_wait_and_reports_cancelled(monkeypatch):
     deadline = time.monotonic() + 1
     while time.monotonic() < deadline and engine.executions["cancel-execution"].get("expected_event_type") != "CONFIRM":
         time.sleep(0.01)
-    cancel_response = engine.handle_request({"command": "cancel_workflow", "execution_id": "cancel-execution"})
+    cancel_response = engine.handle_request({"command": "cancel_workflow", "job_id": "cancel-execution"})
     assert cancel_response["status"] == "accepted"
 
     deadline = time.monotonic() + 1

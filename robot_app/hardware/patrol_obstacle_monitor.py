@@ -25,7 +25,6 @@ class PatrolObstacleMonitor:
         backend_base_url: str,
         job_id: str,
         runtime_id: str,
-        execution_id: str,
         path_id: str,
         waypoint: Any,
         runtime_gateway: Any,
@@ -36,7 +35,7 @@ class PatrolObstacleMonitor:
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
-            backend_base_url, job_id, runtime_id, execution_id, timeout_sec=55.0,
+            backend_base_url, job_id, runtime_id, timeout_sec=55.0,
             media_token_provider=media_token_provider,
         )
         self.job_id = job_id

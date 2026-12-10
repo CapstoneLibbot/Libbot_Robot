@@ -367,9 +367,8 @@ class MoveStep(BaseStep):
                         or context.get("backend_base_url")
                         or ""
                     ).strip().rstrip("/"),
-                    job_id=str(context.get("job_id") or context.get("task_id") or ""),
+                    job_id=str(context.get("job_id") or ""),
                     runtime_id=str(context.get("runtime_id") or "real"),
-                    execution_id=str(context.get("execution_id") or ""),
                     path_id=str(resolved_goal.get("path_id") or ""),
                     waypoint=requested_target,
                     runtime_gateway=self.runtime_gateway,
