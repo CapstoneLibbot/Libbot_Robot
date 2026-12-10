@@ -37,8 +37,8 @@ class PatrolSkill(BaseSkill):
         battery_provider: Optional[Callable[[], Optional[float]]] = None,
         perception_provider: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
         temporary_wait_sec: float = 4.0,
-        fallen_book_threshold: float = 0.48,
-        fallen_book_consecutive_frames: int = 1,
+        fallen_book_threshold: float = 0.55,
+        fallen_book_consecutive_frames: int = 2,
         vision_poll_sec: float = 0.25,
     ) -> None:
         self._navigator = navigator
@@ -382,6 +382,7 @@ class PatrolSkill(BaseSkill):
 
             twist = self._safe_twist()
             angular_z = float(twist.get("angularZ", 0.0)) if isinstance(twist, dict) else 0.0
+            is_spinning = abs(angular_z) > 0.35
 
             perception = self._fetch_perception()
             if isinstance(perception, dict):
@@ -401,7 +402,7 @@ class PatrolSkill(BaseSkill):
                     )
                     last_sequence = seq
 
-                fallen_candidates = [
+                fallen_candidates = [] if is_spinning else [
                     d for d in detections
                     if isinstance(d, dict)
                     and is_fallen_book_label(d.get("label"))
@@ -416,7 +417,10 @@ class PatrolSkill(BaseSkill):
                         bbox = best_det.get("box")
                         object_pose = estimate_object_pose(pose, bbox, frame_width=width, frame_height=height)
                         latch_pose = object_pose or pose
-                        if self._spatial_latch.try_latch(execution_id, "FALLEN_BOOK", latch_pose):
+                        if (
+                            self._spatial_latch.try_latch(execution_id, "FALLEN_BOOK", latch_pose, radius_m=0.8)
+                            and self._spatial_latch.try_latch(execution_id, "FALLEN_BOOK_ROBOT_SPOT", pose, radius_m=1.0)
+                        ):
                             evidence_id = str(uuid.uuid4())
                             observed_at = datetime.now(timezone.utc).isoformat()
                             obs = {
@@ -459,8 +463,8 @@ class PatrolSkill(BaseSkill):
                 else:
                     consecutive_fallen = 0
 
-            # Check for non-blocking avoided obstacles (LiDAR / ultrasonic) while moving.
-            if self._obstacle_monitor is not None and hasattr(self._obstacle_monitor, "check_avoided_obstacle"):
+            # Check for non-blocking avoided obstacles (LiDAR / ultrasonic) while moving (ignore while spinning).
+            if not is_spinning and self._obstacle_monitor is not None and hasattr(self._obstacle_monitor, "check_avoided_obstacle"):
                 try:
                     avoided = self._obstacle_monitor.check_avoided_obstacle()
                 except Exception:

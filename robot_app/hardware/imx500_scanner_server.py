@@ -438,7 +438,7 @@ class CameraFrames:
                 continue
             last_seq = seq
             try:
-                dets = detect_fallen_books_onnx(frame, conf_thresh=0.45)
+                dets = detect_fallen_books_onnx(frame, conf_thresh=0.55)
             except Exception:
                 dets = []
             with self._condition:
