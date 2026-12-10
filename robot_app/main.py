@@ -179,6 +179,7 @@ class RobotApplication:
             pose_provider=lambda: dict(self.ros_node.pose),
             twist_provider=lambda: dict(self.ros_node.twist),
             battery_provider=lambda: self.ros_node.get_battery_for_telemetry(time.monotonic()),
+            detect_obstacles=False,
         )
         self.auto_charge_skill = AutoChargeSkill(self.navigator, motion_safety=self.motion_safety)
 

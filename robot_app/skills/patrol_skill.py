@@ -40,6 +40,7 @@ class PatrolSkill(BaseSkill):
         fallen_book_threshold: float = 0.55,
         fallen_book_consecutive_frames: int = 2,
         vision_poll_sec: float = 0.25,
+        detect_obstacles: bool = True,
     ) -> None:
         self._navigator = navigator
         self._obstacle_monitor = obstacle_monitor
@@ -53,6 +54,7 @@ class PatrolSkill(BaseSkill):
         self._fallen_book_threshold = min(max(float(fallen_book_threshold), 0.0), 1.0)
         self._fallen_book_consecutive_frames = max(1, int(fallen_book_consecutive_frames))
         self._vision_poll_sec = max(0.05, float(vision_poll_sec))
+        self._detect_obstacles = bool(detect_obstacles)
         self._spatial_latch = SpatialLatch()
 
     def execute(
@@ -236,8 +238,8 @@ class PatrolSkill(BaseSkill):
                     "avoided_obstacles_count": watch_stats["avoided_count"],
                 }
 
-            # Temporary obstacle check: wait briefly and retry once if cleared.
-            if self._obstacle_monitor is not None and hasattr(self._obstacle_monitor, "wait_for_clear"):
+            # Temporary obstacle check: wait briefly and retry once if cleared (only when obstacle detection is enabled).
+            if self._detect_obstacles and self._obstacle_monitor is not None and hasattr(self._obstacle_monitor, "wait_for_clear"):
                 if self._obstacle_monitor.wait_for_clear(timeout_sec=self._temporary_wait_sec):
                     retry_result = self._navigator.navigate(target)
                     if str(retry_result.get("move_status", "")).upper() == "COMPLETED":
@@ -251,6 +253,13 @@ class PatrolSkill(BaseSkill):
 
             stop_watch.set()
             watcher.join(timeout=1.0)
+
+            if not self._detect_obstacles:
+                return {
+                    "status": "SKIPPED",
+                    "actual_distance_m": watch_stats["distance_m"],
+                    "avoided_obstacles_count": 0,
+                }
 
             # Persistent blocking obstacle: capture evidence and classify (fallen book vs blocking obstacle).
             robot_pose = self._safe_pose()
@@ -463,8 +472,8 @@ class PatrolSkill(BaseSkill):
                 else:
                     consecutive_fallen = 0
 
-            # Check for non-blocking avoided obstacles (LiDAR / ultrasonic) while moving (ignore while spinning).
-            if not is_spinning and self._obstacle_monitor is not None and hasattr(self._obstacle_monitor, "check_avoided_obstacle"):
+            # Check for non-blocking avoided obstacles (only when obstacle detection is enabled).
+            if self._detect_obstacles and not is_spinning and self._obstacle_monitor is not None and hasattr(self._obstacle_monitor, "check_avoided_obstacle"):
                 try:
                     avoided = self._obstacle_monitor.check_avoided_obstacle()
                 except Exception:
