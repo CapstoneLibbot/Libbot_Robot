@@ -275,7 +275,7 @@ class RobotApplication:
             self._save_pose_state(sample["x"], sample["y"], sample["yaw"])
         elif (
             self.localization.state == "LOCALIZED"
-            and self.localization.needs_global_recovery(
+            and self.localization.should_trigger_global_recovery(
                 cov_x=sample["cov_x"],
                 cov_y=sample["cov_y"],
                 cov_yaw=sample["cov_yaw"],

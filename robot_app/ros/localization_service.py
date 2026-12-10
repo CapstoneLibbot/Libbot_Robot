@@ -14,6 +14,7 @@ class LocalizationService:
     MAX_YAW_VARIANCE = 0.08
     MAX_SAMPLE_POSITION_SPREAD_M = 0.10
     MAX_SAMPLE_YAW_SPREAD_RAD = 0.15
+    GLOBAL_RECOVERY_REQUIRED_SAMPLES = 5
 
     def __init__(
         self,
@@ -35,6 +36,7 @@ class LocalizationService:
         self._samples: list[Dict[str, float]] = []
         self._last_recovery_monotonic = 0.0
         self._global_loc_client: Any = None
+        self._global_recovery_candidate_samples = 0
 
     @property
     def state(self) -> str:
@@ -52,6 +54,7 @@ class LocalizationService:
     def reset_samples(self) -> None:
         with self._lock:
             self._samples.clear()
+            self._global_recovery_candidate_samples = 0
 
     def record_amcl_sample(
         self,
@@ -121,6 +124,23 @@ class LocalizationService:
             or cov_y > self._max_xy_variance * 4.0
             or cov_yaw > self._max_yaw_variance * 4.0
         )
+
+    def should_trigger_global_recovery(
+        self,
+        *,
+        cov_x: float,
+        cov_y: float,
+        cov_yaw: float,
+    ) -> bool:
+        """Require persistent AMCL uncertainty before randomizing its particles."""
+        if not self.needs_global_recovery(cov_x=cov_x, cov_y=cov_y, cov_yaw=cov_yaw):
+            with self._lock:
+                self._global_recovery_candidate_samples = 0
+            return False
+
+        with self._lock:
+            self._global_recovery_candidate_samples += 1
+            return self._global_recovery_candidate_samples >= self.GLOBAL_RECOVERY_REQUIRED_SAMPLES
 
     def trigger_global_localization(self, *, cooldown_sec: float = 10.0) -> bool:
         now = time.monotonic()

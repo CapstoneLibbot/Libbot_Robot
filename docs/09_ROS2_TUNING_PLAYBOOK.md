@@ -32,7 +32,7 @@ ros2 run tf2_ros tf2_echo map base_footprint
 
 ### Bài toán với xe Mecanum LiBot
 - **Encoder (`/odom`):** Tin cậy tốt ở vận tốc tuyến tính $(v_x, v_y)$ trong ngắn hạn, nhưng bánh mecanum dễ trượt khi đi ngang (`vy`) hoặc tăng tốc trên sàn trơn.
-- **IMU GY-BNO055 (`/imu/data`):** Tin cậy tốt ở góc **Yaw** và vận tốc góc **$\omega_z$** (`vyaw`).
+- **IMU GY-BNO055 (`/imu/data`):** Gyro Z (`vyaw`) dùng làm vận tốc quay ngắn hạn; yaw tuyệt đối từ NDOF/la bàn cần kiểm chứng trong môi trường thật vì có thể nhiễu từ trường quanh động cơ và kệ kim loại.
 
 ### Cấu hình tham khảo cho mảng 15 trạng thái
 Thứ tự mảng 15 phần tử trong `robot_localization`:  
@@ -40,7 +40,7 @@ Thứ tự mảng 15 phần tử trong `robot_localization`:
 
 - **`two_d_mode: true`** (robot chạy mặt phẳng 2D, bỏ qua $Z$, roll, pitch).
 - **`odom0` (`/odom` từ `stm32_bridge`):** Nên bật **`vx, vy`** (và có thể `vyaw` nếu cần đối chiếu), tắt `ax, ay, az`.
-- **`imu0` (`/imu/data` từ GY-BNO055):** Bật **`yaw`** và **`vyaw`**.
+- **`imu0` (`/imu/data` từ GY-BNO055):** Cấu hình hiện tại chỉ bật **`vyaw`**. Không trộn yaw tuyệt đối từ la bàn vào EKF vì nhiễu từ trường quanh động cơ/kệ có thể làm hướng nhảy khi robot quay; AMCL dùng LiDAR để neo hướng trong map. Chỉ bật lại `yaw` tuyệt đối sau khi kiểm tra ổn định trên robot thật.
 - **Bẫy cần tránh:** **Không** bật gia tốc tuyến tính (`ax`, `ay`) từ IMU MEMS phổ thông vì nhiễu bias tích phân 2 lần sẽ làm pose $(X, Y)$ trôi rất nhanh ngay cả khi đứng yên.
 - **Gợi ý mở rộng (nếu trượt bánh nặng):** Có thể tham khảo thêm **`rf2o_laser_odometry`** (tính 2D odometry từ 2 lần quét LiDAR `/scan` liên tiếp bằng Range Flow) làm nguồn `odom1` đưa vào EKF khi đi ngang nhiều.
 

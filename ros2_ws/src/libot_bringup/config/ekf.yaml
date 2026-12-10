@@ -26,11 +26,13 @@ ekf_filter_node:
     odom0_differential: false
     odom0_relative: false
 
-    # GY-BNO055 9-DOF IMU: trust yaw orientation and angular velocity (vyaw).
+    # GY-BNO055 9-DOF IMU: use angular velocity around Z (vyaw), but do not
+    # fuse absolute yaw. Indoor magnetic interference from motors/shelving can
+    # make the compass heading jump during turns; AMCL + LiDAR anchors map yaw.
     # Keep linear accelerations (ax, ay) disabled to avoid double-integration drift.
     imu0: /imu/data
     imu0_config: [false, false, false,
-                  false, false, true,
+                  false, false, false,
                   false, false, false,
                   false, false, true,
                   false, false, false]

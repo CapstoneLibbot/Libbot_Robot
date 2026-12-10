@@ -52,16 +52,13 @@ map
 
 ### Vấn đề thực tế của xe Mecanum
 1. **Encoder bánh xe bị trượt (Wheel Slip):** Bánh mecanum dùng các con lăn nghiêng 45°, khi đi ngang (`vy`) hoặc tăng tốc nhanh trên sàn trơn, bánh quay nhưng thân xe không dịch chuyển tương ứng → odometry thuần từ encoder bị sai số tích lũy rất nhanh (chạy 1 vòng có thể lệch hàng chục cm).
-2. **IMU MEMS bị trôi (Bias/Drift):** Con quay hồi chuyển MEMS tích phân vận tốc góc theo thời gian sẽ bị trôi góc nếu đứng yên hoặc không được hiệu chỉnh. GY-BNO055 có bộ lọc NDOF tích hợp sẵn trên chip giúp giảm trôi nhưng vẫn có nhiễu khi rung lắc động cơ.
+2. **IMU MEMS và nhiễu từ trường:** Gyro MEMS có thể trôi theo thời gian. BNO055 đang chạy chế độ NDOF nên góc yaw còn phụ thuộc la bàn; động cơ và kim loại gần robot có thể làm hướng tuyệt đối nhảy, nhất là khi quay.
 
 ### Giải pháp: Trộn Encoder + IMU bằng EKF
 - Sử dụng package `robot_localization` (`ekf_node`) để kết hợp:
   - `/odom` từ encoder (`stm32_bridge`): tin cậy **vận tốc tuyến tính ($v_x, v_y$)** trong ngắn hạn.
-  - `/imu/data` từ GY-BNO055: tin cậy **góc yaw và vận tốc góc ($\omega_z$)**.
-- **Trạng thái hiện tại trong repo:** File [ekf.yaml](file:///Users/mac/Projects/captones/Libbot_Robot/ros2_ws/src/libot_bringup/config/ekf.yaml) đang **rỗng** và `stm32_bridge.py` đang phát trực tiếp TF `odom → base_footprint`.
-- **Mục tiêu khi refactor/nâng cấp:**
-  - Thêm tham số `publish_tf` vào `stm32_bridge.py` (tắt `publish_tf:=false` khi chạy EKF).
-  - Cấu hình `ekf.yaml` ở tần số `30–50 Hz`, trộn `odom0` (`/odom`) và `imu0` (`/imu/data`), để `ekf_node` phát `/odometry/filtered` và TF `odom → base_footprint`.
+  - `/imu/data` từ GY-BNO055: hiện chỉ fuse **vận tốc góc ($\omega_z$)** vào EKF; bỏ yaw tuyệt đối để tránh nhiễu từ trường làm heading nhảy khi robot quay. AMCL dùng LiDAR để neo hướng trên map.
+- **Cấu hình hiện tại:** `ekf.yaml` bật EKF ở 30 Hz, nhận vận tốc từ encoder và vận tốc góc Z từ encoder + gyro; tắt yaw tuyệt đối từ la bàn. EKF phát TF `odom → base_footprint`, còn `stm32_bridge` tắt TF trực tiếp khi EKF chạy.
 
 ---
 
