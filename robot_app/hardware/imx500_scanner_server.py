@@ -55,6 +55,7 @@ class CameraFrames:
         self._jpeg: bytes | None = None
         self._sequence = 0
         self._obstacle_detections: list[dict[str, Any]] = []
+        self._last_fallen_detections: list[dict[str, Any]] = []
         self._obstacle_model_error: str | None = None
         self._error: str | None = None
         self.patrol_threshold = min(max(float(patrol_threshold), 0.0), 1.0)
@@ -317,7 +318,7 @@ class CameraFrames:
         camera = None
         try:
             from picamera2 import Picamera2
-            from PIL import Image
+            from PIL import Image, ImageDraw
 
             cameras = _imx500_cameras()
             if not cameras:
@@ -380,15 +381,28 @@ class CameraFrames:
                             model_error = f"IMX500 inference unavailable ({type(exc).__name__})."
                     if self._sequence % 3 == 0:
                         try:
-                            fallen_dets = detect_fallen_books_onnx(frame, conf_thresh=0.55)
-                            if fallen_dets:
-                                detections.extend(fallen_dets)
+                            self._last_fallen_detections = detect_fallen_books_onnx(frame, conf_thresh=0.55)
                         except Exception:
-                            pass
+                            self._last_fallen_detections = []
+                    if self._last_fallen_detections:
+                        detections.extend(self._last_fallen_detections)
                 finally:
                     request.release()
+                pil_img = Image.fromarray(frame)
+                if self._last_fallen_detections:
+                    draw = ImageDraw.Draw(pil_img)
+                    for det in self._last_fallen_detections:
+                        box = det.get("box") or []
+                        if len(box) == 4:
+                            bx, by, bw, bh = [int(v) for v in box]
+                            x2, y2 = bx + bw, by + bh
+                            draw.rectangle([bx, by, x2, y2], outline=(239, 68, 68), width=3)
+                            label = f"FALLEN_BOOK {float(det.get('confidence', 0.0)) * 100:.0f}%"
+                            ty = max(0, by - 16)
+                            draw.rectangle([bx, ty, bx + len(label) * 7 + 8, ty + 16], fill=(239, 68, 68))
+                            draw.text((bx + 4, ty + 2), label, fill=(255, 255, 255))
                 output = io.BytesIO()
-                Image.fromarray(frame).save(output, format="JPEG", quality=self.jpeg_quality)
+                pil_img.save(output, format="JPEG", quality=self.jpeg_quality)
                 jpeg = output.getvalue()
                 with self._condition:
                     self._frame = frame
