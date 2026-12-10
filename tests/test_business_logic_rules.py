@@ -61,7 +61,9 @@ class BusinessLogicRulesTests(unittest.TestCase):
         self.assertEqual(res.status, "SUCCEEDED")
         self.assertEqual(len(res.data["skipped"]), 1)
         self.assertEqual(len(res.data["visited"]), 1)
-        media.post_bytes.assert_called_once()
+        media.post_json.assert_called_once()
+        self.assertEqual(media.post_json.call_args[0][0], "/api/workflow-data/patrol/evidence")
+        self.assertEqual(media.post_json.call_args[0][1]["category"], "OBSTACLE_BLOCKING")
         rpc.request_operation.assert_called_once()
         self.assertEqual(rpc.request_operation.call_args[0][0], "patrol.observation")
 

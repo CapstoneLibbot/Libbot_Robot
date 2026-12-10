@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 from typing import Any
 
+from hardware.patrol_vision import detect_fallen_books_onnx
 from hardware.qr_code_reader import decode_qr_codes
 from hardware.shelf_vision import analyze_shelf_frame, draw_debug_overlay
 
@@ -240,6 +241,29 @@ class CameraFrames:
             raise TimeoutError("No camera frame available for obstacle evidence.")
         return result
 
+    def latest_perception(self, include_image: bool = True) -> dict[str, Any]:
+        """Return the latest JPEG frame and IMX500 detections from RAM without blocking."""
+        self.start()
+        with self._condition:
+            jpeg = self._jpeg
+            detections = list(self._obstacle_detections)
+            sequence = self._sequence
+            model_error = self._obstacle_model_error
+            error = self._error
+        if error and jpeg is None:
+            return {"status": "error", "message": error, "detections": [], "sequence": sequence}
+        payload: dict[str, Any] = {
+            "status": "ok" if jpeg is not None else "warming_up",
+            "sequence": sequence,
+            "width": self.width,
+            "height": self.height,
+            "detections": detections,
+            "model_error": model_error,
+        }
+        if include_image and jpeg is not None:
+            payload["image_base64"] = base64.b64encode(jpeg).decode("ascii")
+        return payload
+
     def scan(
         self,
         timeout_sec: float,
@@ -354,6 +378,13 @@ class CameraFrames:
                             model_error = None
                         except Exception as exc:
                             model_error = f"IMX500 inference unavailable ({type(exc).__name__})."
+                    if self._sequence % 3 == 0:
+                        try:
+                            fallen_dets = detect_fallen_books_onnx(frame, conf_thresh=0.55)
+                            if fallen_dets:
+                                detections.extend(fallen_dets)
+                        except Exception:
+                            pass
                 finally:
                     request.release()
                 output = io.BytesIO()
@@ -451,6 +482,8 @@ class ScannerRequestHandler(StreamRequestHandler):
                 response = camera.acknowledge_patrol_detection(str(payload.get("observation_id", "")))
             elif payload.get("command") == "capture_obstacle":
                 response = camera.capture_obstacle()
+            elif payload.get("command") == "latest_perception":
+                response = camera.latest_perception(include_image=bool(payload.get("include_image", True)))
             elif payload.get("command") == "capture":
                 response = camera.capture()
             elif payload.get("command") == "inspect_shelf":
@@ -503,6 +536,15 @@ class CameraStreamHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if self.path == "/latest-perception":
+            payload = json.dumps(server.camera.latest_perception(include_image=True)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(payload)
             return

@@ -5,7 +5,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from state.blackboard import Blackboard
+from state.blackboard import Blackboard, resolve_path
 
 _VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_.]+)\}")
 _VALID_STEP_TYPES = {
@@ -88,6 +88,10 @@ class WorkflowRunner:
             bb = Blackboard()
             if isinstance(initial_context, dict):
                 bb.update_variables(initial_context)
+            bb.set_internal("_execution_id", execution_id)
+            bb.set_internal("_job_id", task_id)
+            if request.get("runtime_id") is not None:
+                bb.set_internal("_runtime_id", request.get("runtime_id"))
             cancel_ev = threading.Event()
             preempt_ev = threading.Event()
             self._blackboards[execution_id] = bb
@@ -154,8 +158,11 @@ class WorkflowRunner:
         current_id = str(steps[0].get("id") or 0)
         final_status = "COMPLETED"
         final_error: Optional[str] = None
+        step_seq = 0
 
         while current_id is not None:
+            step_seq += 1
+            bb.set_internal("_step_seq", step_seq)
             if cancel_ev.is_set():
                 final_status = "CANCELLED"
                 break
@@ -176,12 +183,17 @@ class WorkflowRunner:
             self._emit("job.execution.state", {"executionId": execution_id, "state": "STEP_STARTED", "step": step_name})
 
             resolved_step = dict(step)
-            if isinstance(step.get("params"), dict):
-                resolved_step["params"] = self.resolve_params(step["params"], bb)
+            raw_params = step.get("params")
+            if not isinstance(raw_params, dict) and isinstance(step.get("configuration"), dict):
+                cfg = step["configuration"]
+                raw_params = cfg.get("params") if isinstance(cfg.get("params"), dict) else cfg
+            if isinstance(raw_params, dict):
+                resolved_step["params"] = self.resolve_params(raw_params, bb)
 
             handler = self._step_handlers.get(step_type)
             if step_type == "END":
-                end_status = str(step.get("result_status") or "SUCCEEDED").upper()
+                end_params = resolved_step.get("params") if isinstance(resolved_step.get("params"), dict) else {}
+                end_status = str(step.get("result_status") or end_params.get("result_status") or "SUCCEEDED").upper()
                 result = {"status": end_status, "workflow_status": end_status}
                 final_status = "COMPLETED" if end_status == "SUCCEEDED" else "FAILED"
                 self._append_result(execution_id, step_name, result)
@@ -249,9 +261,11 @@ class WorkflowRunner:
         mapping = step.get("output_mapping")
         if not isinstance(mapping, dict):
             return
-        for target_var, source_key in mapping.items():
-            if source_key in result:
-                bb.set(str(target_var), result[source_key])
+        sentinel = object()
+        for source_path, target_var in mapping.items():
+            value = resolve_path(result, str(source_path), sentinel)
+            if value is not sentinel:
+                bb.set(str(target_var), value)
 
     @staticmethod
     def _pick_next_step(

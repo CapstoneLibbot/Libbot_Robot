@@ -40,12 +40,12 @@ amcl:
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 1.0
-    # Refresh AMCL near goals before small final corrections accumulate.
-    update_min_a: 0.03
-    update_min_d: 0.02
-    z_hit: 0.5
+    # Refresh AMCL periodically without overloading Pi CPU.
+    update_min_a: 0.08
+    update_min_d: 0.08
+    z_hit: 0.85
     z_max: 0.05
-    z_rand: 0.5
+    z_rand: 0.15
     z_short: 0.05
     scan_topic: scan
 bt_navigator:

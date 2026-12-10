@@ -31,7 +31,7 @@ from state.robot_mode import RobotMode, RobotModeMachine
 from transport.command_router import CommandRouter
 from transport.media_client import BackendMediaClient
 from workflow.runner import WorkflowRunner
-from workflow.steps.adapters import make_display_adapter, make_notify_adapter, make_skill_step_adapter
+from workflow.steps.adapters import make_display_adapter, make_move_step_adapter, make_notify_adapter, make_skill_step_adapter
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config" / "settings.json"
@@ -43,11 +43,12 @@ def load_settings() -> dict:
 
 
 class _RosPatrolMonitorAdapter:
-    """Bridges RosRuntimeNode live range/scan state + camera snapshot into PatrolSkill."""
+    """Bridges RosRuntimeNode live range/scan state + IMX500 perception into PatrolSkill."""
 
-    def __init__(self, ros_node: RosRuntimeNode, snapshot_fn: Any) -> None:
+    def __init__(self, ros_node: RosRuntimeNode, snapshot_fn: Any, perception_fn: Any = None) -> None:
         self._ros_node = ros_node
         self._snapshot_fn = snapshot_fn
+        self._perception_fn = perception_fn
 
     def wait_for_clear(self, timeout_sec: float = 4.0) -> bool:
         deadline = time.monotonic() + max(0.2, float(timeout_sec))
@@ -58,6 +59,34 @@ class _RosPatrolMonitorAdapter:
             time.sleep(0.1)
         return False
 
+    def get_latest_perception(self) -> Optional[Dict[str, Any]]:
+        if self._perception_fn is not None:
+            data = self._perception_fn()
+            if isinstance(data, dict):
+                return data
+        jpeg = self._snapshot_fn()
+        if not jpeg:
+            return None
+        return {"image_bytes": jpeg, "detections": [], "width": 1280, "height": 720}
+
+    def check_avoided_obstacle(self) -> Optional[Dict[str, Any]]:
+        """Detect a non-blocking obstacle in the corridor while the robot is still moving."""
+        state = self._ros_node.get_patrol_obstacle_state(threshold_m=0.70)
+        blocked_dirs = state.get("blocked_directions") or []
+        if not blocked_dirs:
+            return None
+        # Only report forward/side obstacles encountered while moving.
+        corridor_dirs = [d for d in blocked_dirs if d in {"front", "left", "right"}]
+        if not corridor_dirs:
+            return None
+        return {
+            "detected": True,
+            "sensor_sources": ["ultrasonic"],
+            "pose": state.get("pose", {}),
+            "blocked_directions": corridor_dirs,
+            "message": f"Phát hiện vật cản tầm thấp ({', '.join(corridor_dirs)}) trên hành lang.",
+        }
+
     def capture_incident(self, target: Dict[str, Any]) -> Dict[str, Any]:
         state = self._ros_node.get_patrol_obstacle_state()
         jpeg = self._snapshot_fn()
@@ -65,6 +94,7 @@ class _RosPatrolMonitorAdapter:
             "target": target,
             "blocked_directions": state.get("blocked_directions", []),
             "pose": state.get("pose", {}),
+            "sensor_sources": ["lidar", "ultrasonic"] if state.get("blocked_directions") else ["lidar"],
             "image_bytes": jpeg,
         }
 
@@ -138,15 +168,22 @@ class RobotApplication:
         )
         self.patrol_skill = PatrolSkill(
             self.navigator,
-            obstacle_monitor=_RosPatrolMonitorAdapter(self.ros_node, self._fetch_snapshot_bytes),
+            obstacle_monitor=_RosPatrolMonitorAdapter(
+                self.ros_node,
+                self._fetch_snapshot_bytes,
+                self._fetch_latest_perception,
+            ),
             media_client=self.media_client,
             rpc_client=self.mqtt,
+            pose_provider=lambda: dict(self.ros_node.pose),
+            twist_provider=lambda: dict(self.ros_node.twist),
+            battery_provider=lambda: self.ros_node.get_battery_for_telemetry(time.monotonic()),
         )
         self.auto_charge_skill = AutoChargeSkill(self.navigator, motion_safety=self.motion_safety)
 
         self.workflow_runner = WorkflowRunner(
             step_handlers={
-                "MOVE": make_skill_step_adapter(self.navigate_skill),
+                "MOVE": make_move_step_adapter(self.navigate_skill, self.patrol_skill),
                 "SCAN": make_skill_step_adapter(self.shelf_sweep_skill),
                 "DISPLAY": make_display_adapter(self.display),
                 "NOTIFY": make_notify_adapter(self.audio),
@@ -234,10 +271,13 @@ class RobotApplication:
             if self.mode_machine.mode == RobotMode.IDLE:
                 self.mode_machine.transition(RobotMode.READY, reason="amcl_localized", force=True)
             self._save_pose_state(sample["x"], sample["y"], sample["yaw"])
-        elif self.localization.needs_global_recovery(
-            cov_x=sample["cov_x"],
-            cov_y=sample["cov_y"],
-            cov_yaw=sample["cov_yaw"],
+        elif (
+            self.localization.state == "LOCALIZED"
+            and self.localization.needs_global_recovery(
+                cov_x=sample["cov_x"],
+                cov_y=sample["cov_y"],
+                cov_yaw=sample["cov_yaw"],
+            )
         ):
             self.localization.trigger_global_localization()
 
@@ -342,8 +382,15 @@ class RobotApplication:
         battery = self.ros_node.get_battery_for_telemetry(now)
         self._check_low_battery_auto_charge(battery)
         nav_ready = self.mode_machine.mode in {RobotMode.READY, RobotMode.NAVIGATING, RobotMode.EXECUTING_JOB}
+        raw_pose = dict(self.ros_node.pose)
+        pose_theta = float(raw_pose.get("theta", raw_pose.get("yaw", 0.0)))
         payload: Dict[str, Any] = {
-            "pose": dict(self.ros_node.pose),
+            "pose": {
+                "x": float(raw_pose.get("x", 0.0)),
+                "y": float(raw_pose.get("y", 0.0)),
+                "theta": pose_theta,
+                "yaw": pose_theta,
+            },
             "twist": dict(self.ros_node.twist),
             "batteryUpdated": battery is not None,
             "localizationState": self.localization.state,
@@ -382,13 +429,21 @@ class RobotApplication:
         if self.mqtt is None or not self._active_map_id or not hasattr(self.mqtt, "request_operation"):
             return None
         try:
-            endpoints = self.mqtt.request_operation("maps.endpoints", {"id": self._active_map_id}, timeout=5.0)
+            raw = self.mqtt.request_operation("maps.endpoints", {"id": self._active_map_id}, timeout=5.0)
+            endpoints = raw.get("items") or raw.get("endpoints") if isinstance(raw, dict) else raw
             if isinstance(endpoints, list):
-                for preferred in ("WAIT", "WAIT POINT", "PARK"):
+                for preferred in ("WAIT", "WAIT POINT", "WAIT_POINT", "PARK"):
                     for ep in endpoints:
-                        if isinstance(ep, dict) and str(ep.get("endpoint_type") or ep.get("type") or "").upper() == preferred:
+                        if not isinstance(ep, dict):
+                            continue
+                        ep_type = str(ep.get("endpointType") or ep.get("endpoint_type") or ep.get("type") or "").strip().upper()
+                        if ep_type == preferred:
                             self._wait_endpoint = ep
                             return ep
+                for ep in endpoints:
+                    if isinstance(ep, dict) and "wait" in str(ep.get("name") or "").lower():
+                        self._wait_endpoint = ep
+                        return ep
         except Exception:
             pass
         return None
@@ -490,11 +545,16 @@ class RobotApplication:
                         "ros2", "launch", "libot_bringup", "navigation.launch.py",
                         f"map:={candidate}",
                         f"use_sim_time:={'true' if self.use_sim_time else 'false'}",
+                        "use_hardware:=false",
+                        "start_workflow_app:=false",
+                        "use_rviz:=false",
                     ]
                     if "keepout" in mask_paths:
                         cmd.append(f"keepout_mask:={mask_paths['keepout']}")
                     if "speed" in mask_paths:
                         cmd.append(f"speed_mask:={mask_paths['speed']}")
+                    if mask_paths:
+                        cmd.append("zones_enabled:=true")
                     self.process_manager.start("navigation", cmd)
                     launched_nav = True
 
@@ -517,29 +577,48 @@ class RobotApplication:
         }
 
     def _auto_localize_after_nav_start(self, seq: int, explicit_pose: Optional[Dict[str, Any]]) -> None:
-        # Wait briefly for Nav2/AMCL to come up, then seed initial pose automatically.
-        time.sleep(4.0)
+        # Wait until AMCL lifecycle node is active before publishing initial pose.
+        if hasattr(self.ros_node, "wait_for_amcl_active"):
+            self.ros_node.wait_for_amcl_active(timeout_sec=20.0)
+        else:
+            time.sleep(4.0)
         if seq != self._nav_bootstrap_seq or self.localization.state == "LOCALIZED":
             return
         pose = explicit_pose or self._load_pose_state() or self._resolve_wait_endpoint()
         if isinstance(pose, dict):
             x = float(pose.get("x", pose.get("positionX", 0.0)))
             y = float(pose.get("y", pose.get("positionY", 0.0)))
-            theta = float(pose.get("theta", 0.0))
+            theta = float(pose.get("theta", pose.get("yaw", 0.0)))
             self.localization.reset_samples()
             self.localization.set_state("LOCALIZING")
             self.ros_node.publish_initial_pose(x, y, theta)
-        else:
-            self.localization.trigger_global_localization()
+            if hasattr(self.ros_node, "request_nomotion_update"):
+                self.ros_node.request_nomotion_update(
+                    count=10,
+                    interval_sec=0.3,
+                    stop_when=lambda: seq != self._nav_bootstrap_seq or self.localization.state == "LOCALIZED",
+                )
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if seq != self._nav_bootstrap_seq or self.localization.state == "LOCALIZED":
+                    return
+                time.sleep(0.25)
+            if seq == self._nav_bootstrap_seq and self.localization.state != "LOCALIZED":
+                self.ros_node.publish_manual_velocity(0.0, 0.0, 0.35)
+                time.sleep(1.5)
+                self.ros_node.publish_manual_velocity(0.0, 0.0, -0.35)
+                time.sleep(1.5)
+                self.ros_node.publish_manual_velocity(0.0, 0.0, 0.0)
+            return
 
-        # If AMCL hasn't converged after 8s, trigger global localization + gentle in-place turn.
+        # No known pose: fall back to global localization + gentle in-place turn.
+        self.localization.trigger_global_localization()
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if seq != self._nav_bootstrap_seq or self.localization.state == "LOCALIZED":
                 return
             time.sleep(0.5)
         if seq == self._nav_bootstrap_seq and self.localization.state != "LOCALIZED":
-            self.localization.trigger_global_localization()
             self.ros_node.publish_manual_velocity(0.0, 0.0, 0.35)
             time.sleep(2.5)
             self.ros_node.publish_manual_velocity(0.0, 0.0, 0.0)
@@ -566,10 +645,30 @@ class RobotApplication:
 
     def _cmd_set_initial_pose(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         pose = payload.get("pose") or {}
-        x, y, theta = float(pose.get("x", 0.0)), float(pose.get("y", 0.0)), float(pose.get("theta", 0.0))
+        x, y = float(pose.get("x", pose.get("positionX", 0.0))), float(pose.get("y", pose.get("positionY", 0.0)))
+        theta = float(pose.get("theta", pose.get("yaw", 0.0)))
         self.localization.reset_samples()
         self.localization.set_state("LOCALIZING")
+        self.ros_node.pose = {"x": x, "y": y, "theta": theta}
         self.ros_node.publish_initial_pose(x, y, theta)
+        self._save_pose_state(x, y, theta)
+
+        def _confirm_manual_pose() -> None:
+            sent = 0
+            if hasattr(self.ros_node, "request_nomotion_update"):
+                res = self.ros_node.request_nomotion_update(
+                    count=8,
+                    interval_sec=0.25,
+                    stop_when=lambda: self.localization.state == "LOCALIZED",
+                )
+                if isinstance(res, int):
+                    sent = res
+            if sent > 0 and self.localization.state != "LOCALIZED":
+                self.localization.set_state("LOCALIZED")
+                if self.mode_machine.mode == RobotMode.IDLE:
+                    self.mode_machine.transition(RobotMode.READY, reason="manual_initial_pose_confirmed", force=True)
+
+        threading.Thread(target=_confirm_manual_pose, daemon=True).start()
         return {"status": "accepted", "pose": {"x": x, "y": y, "theta": theta}}
 
     def _cmd_start_navigation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -596,9 +695,9 @@ class RobotApplication:
                 self._error = str(exc)
 
         self.ros_node.send_navigation_goal(
-            float(target.get("x", 0.0)),
-            float(target.get("y", 0.0)),
-            float(target.get("theta", 0.0)),
+            float(target.get("x", target.get("positionX", 0.0))),
+            float(target.get("y", target.get("positionY", 0.0))),
+            float(target.get("theta", target.get("yaw", 0.0))),
             on_goal_response=_on_goal_response,
         )
         return {"status": "accepted", "goal_id": goal_id}
@@ -648,27 +747,159 @@ class RobotApplication:
         except Exception:
             return None
 
+    def _fetch_latest_perception(self) -> Optional[Dict[str, Any]]:
+        port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
+        token = os.getenv("LIBOT_CAMERA_STREAM_TOKEN", "").strip()
+        req = request.Request(f"http://127.0.0.1:{port}/latest-perception", method="GET")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with request.urlopen(req, timeout=1.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                b64 = data.pop("image_base64", None)
+                if isinstance(b64, str) and b64:
+                    import base64
+                    data["image_bytes"] = base64.b64decode(b64)
+                return data
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _infer_action_operation(action: str, explicit_operation: str) -> str:
+        if explicit_operation:
+            return explicit_operation
+        upper = action.upper()
+        if "PATROL" in upper:
+            return "patrol.action"
+        if "INVENTORY" in upper or upper in {"VERIFY_BOOK", "UPDATE_BOOK_ITEM_INVENTORY_STATUS"}:
+            return "inventory.action"
+        return ""
+
+    def _capture_patrol_endpoint_evidence(self, rpc_payload: Dict[str, Any]) -> Dict[str, Any]:
+        jpeg = self._fetch_snapshot_bytes()
+        if not jpeg:
+            return {"captured": False, "reason": "camera_unavailable"}
+        job_id = str(rpc_payload.get("job_id") or "")
+        execution_id = str(rpc_payload.get("execution_id") or "")
+        if not self.backend_url or not job_id or not execution_id:
+            return {"captured": True, "bytes": len(jpeg), "uploaded": False}
+        try:
+            import uuid
+            from datetime import datetime, timezone
+            from hardware.patrol_evidence import PatrolEvidenceUploader
+
+            uploader = PatrolEvidenceUploader(
+                self.backend_url,
+                job_id,
+                str(rpc_payload.get("runtime_id") or self.runtime_id),
+                execution_id,
+                media_token_provider=(
+                    self.media_client.get_bearer_token
+                    if hasattr(self.media_client, "get_bearer_token")
+                    else (self.media_client.get_token if hasattr(self.media_client, "get_token") else None)
+                ),
+            )
+            evidence_id = str(uuid.uuid4())
+            upload_res = uploader.upload_and_record(
+                evidence_id=evidence_id,
+                evidence_type="ENDPOINT_CAPTURE",
+                path_id=rpc_payload.get("path_id"),
+                image=jpeg,
+                observed_at_utc=datetime.now(timezone.utc).isoformat(),
+                endpoint_id=rpc_payload.get("endpoint_id"),
+                endpoint_name=rpc_payload.get("endpoint_name"),
+                robot_pose=dict(self.ros_node.pose),
+            )
+            return {"captured": True, "uploaded": True, **upload_res}
+        except Exception as exc:
+            return {"captured": True, "uploaded": False, "upload_error": str(exc)}
+
     def _handle_process_data_step(self, step: Dict[str, Any], bb: Any, cancel_ev: Any, preempt_ev: Any) -> Dict[str, Any]:
         params = step.get("params") if isinstance(step.get("params"), dict) else step
-        operation = str(params.get("operation") or "").strip()
+        explicit_op = str(params.get("operation") or "").strip()
+        action = str(params.get("action") or "").strip().upper()
+        operation = self._infer_action_operation(action, explicit_op)
+
+        if not action:
+            if operation and self.mqtt is not None and hasattr(self.mqtt, "request_operation"):
+                try:
+                    rpc_payload = dict(params.get("payload") or {})
+                    result = self.mqtt.request_operation(operation, rpc_payload, timeout=10.0)
+                    return {"status": "SUCCEEDED", "data": result}
+                except Exception as exc:
+                    return {"status": "FAILED", "error": str(exc)}
+            return {"status": "SUCCEEDED", "data": params}
+
+        raw_payload = dict(params.get("payload") or {})
+        if action == "CAPTURE_PATROL_ENDPOINT":
+            capture_info = self._capture_patrol_endpoint_evidence(raw_payload)
+            raw_payload.setdefault("capture", capture_info)
+
         if operation and self.mqtt is not None and hasattr(self.mqtt, "request_operation"):
             try:
-                rpc_payload = dict(params.get("payload") or {})
-                result = self.mqtt.request_operation(operation, rpc_payload, timeout=10.0)
-                return {"status": "SUCCEEDED", "data": result}
+                exec_id = bb.get_internal("_execution_id") if hasattr(bb, "get_internal") else None
+                job_id = raw_payload.get("job_id") or (bb.get_internal("_job_id") if hasattr(bb, "get_internal") else None)
+                step_seq = bb.get_internal("_step_seq") if hasattr(bb, "get_internal") else None
+                step_key = step.get("id") or step.get("name") or action
+                default_idem = f"{exec_id or 'exec'}:{step_key}:{step_seq}" if step_seq is not None else f"{exec_id or 'exec'}:{step_key}"
+                envelope = {
+                    "jobId": job_id,
+                    "runtimeId": raw_payload.get("runtime_id") or self.runtime_id,
+                    "action": action,
+                    "payload": raw_payload,
+                    "idempotencyKey": str(params.get("idempotency_key") or default_idem),
+                }
+                result = self.mqtt.request_operation(operation, envelope, timeout=10.0)
+                data = result.get("data") if isinstance(result, dict) and "data" in result else result
+                return {"status": "SUCCEEDED", "data": data, "raw": result}
             except Exception as exc:
                 return {"status": "FAILED", "error": str(exc)}
-        return {"status": "SUCCEEDED", "data": params}
+        return {"status": "SUCCEEDED", "data": raw_payload or params}
+
+    @staticmethod
+    def _coerce_numeric(value: Any) -> Optional[float]:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
 
     def _handle_evaluate_step(self, step: Dict[str, Any], bb: Any, cancel_ev: Any, preempt_ev: Any) -> Dict[str, Any]:
         params = step.get("params") if isinstance(step.get("params"), dict) else step
+        op = str(params.get("operator") or "truthy").strip().upper()
+
+        if "left" in params or "right" in params:
+            left = params.get("left")
+            right = params.get("right")
+            left_num = self._coerce_numeric(left)
+            right_num = self._coerce_numeric(right)
+            if op in {"EQUAL", "EQUALS", "EQ"}:
+                passed = left == right if (left_num is None or right_num is None) else left_num == right_num
+            elif op in {"NOT_EQUAL", "NOT_EQUALS", "NEQ"}:
+                passed = left != right if (left_num is None or right_num is None) else left_num != right_num
+            elif op in {"GREATER_THAN", "GT"}:
+                passed = left_num is not None and right_num is not None and left_num > right_num
+            elif op in {"GREATER_THAN_OR_EQUAL", "GTE"}:
+                passed = left_num is not None and right_num is not None and left_num >= right_num
+            elif op in {"LESS_THAN", "LT"}:
+                passed = left_num is not None and right_num is not None and left_num < right_num
+            elif op in {"LESS_THAN_OR_EQUAL", "LTE"}:
+                passed = left_num is not None and right_num is not None and left_num <= right_num
+            elif op == "IN":
+                passed = isinstance(right, (list, tuple, set)) and left in right
+            else:
+                passed = bool(left)
+            return {"status": "TRUE" if passed else "FALSE", "value": left}
+
         variable = str(params.get("variable") or "")
         value = bb.get(variable) if variable else params.get("value")
-        op = str(params.get("operator") or "truthy").lower()
         expected = params.get("expected")
-        if op == "equals":
+        if op in {"EQUALS", "EQUAL"}:
             passed = value == expected
-        elif op == "not_empty":
+        elif op == "NOT_EMPTY":
             passed = bool(value)
         else:
             passed = bool(value)

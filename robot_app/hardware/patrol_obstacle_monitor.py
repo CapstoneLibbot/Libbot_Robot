@@ -10,10 +10,11 @@ from typing import Any, Callable, Optional
 
 from hardware.barcode_scanner import BarcodeScanner
 from hardware.patrol_evidence import PatrolEvidenceUploader
+from hardware.patrol_vision import AsyncEvidenceQueue
 
 
 class PatrolObstacleMonitor:
-    """Pause for a confirmed obstacle, record evidence, and let Nav2 replan."""
+    """Observe patrol obstacles without stalling Nav2, and upload evidence asynchronously."""
 
     BLOCKED_AFTER_SEC = 5.0
     POLL_INTERVAL_SEC = 0.2
@@ -112,37 +113,38 @@ class PatrolObstacleMonitor:
                         return
                     self._abort.wait(self.POLL_INTERVAL_SEC)
                     continue
-            if self.on_blocked is not None and (not cancel_requested or not state.get("stopped")) and now >= next_cancel_at:
-                try:
-                    accepted = bool(self.on_blocked())
-                    cancel_requested = cancel_requested or accepted
-                    next_cancel_at = now + 1.0
-                    if accepted:
-                        self.interrupted_event.set()
-                        prior = self.incident_latch.setdefault("points", [])
-                        point = initial_state["point"]
-                        if not any(math.hypot(point["x"] - item["x"], point["y"] - item["y"]) <= 0.5 for item in prior):
-                            prior.append(dict(point))
-                except Exception as exc:
-                    self.last_error = f"Could not pause navigation for patrol obstruction: {exc}"
-            if self._stop.is_set() and not cancel_requested:
-                return
-            if cancel_requested and state.get("stopped") and blocked_since is None:
-                blocked_since = now
-            if blocked_since is not None and now - blocked_since >= self.BLOCKED_AFTER_SEC:
-                if not recorded:
-                    try:
-                        self._record_obstruction(evidence_id, initial_state or {})
-                    except Exception as exc:
-                        self.last_error = f"Patrol obstruction report failed: {exc}"
-                    recorded = True
-                    state = self.runtime_gateway.get_patrol_obstacle_state()
-                # Do not reissue a goal while all relevant sensor data is stale.
-                if state.get("fresh"):
+            if state.get("stopped"):
+                if blocked_since is None:
+                    blocked_since = now
+            else:
+                blocked_since = None
+
+            category = "OBSTACLE_BLOCKING" if (blocked_since is not None and now - blocked_since >= self.BLOCKED_AFTER_SEC) else "OBSTACLE_AVOIDED"
+            if not recorded and (category == "OBSTACLE_AVOIDED" or blocked_since is not None):
+                prior = self.incident_latch.setdefault("points", [])
+                point = initial_state.get("point") if isinstance(initial_state, dict) else None
+                if isinstance(point, dict) and not any(math.hypot(point["x"] - item["x"], point["y"] - item["y"]) <= 0.8 for item in prior):
+                    prior.append(dict(point))
+                async_q = AsyncEvidenceQueue(
+                    lambda job: self.uploader.upload_and_record(**job),
+                    max_retries=1,
+                )
+                self._enqueue_obstruction(async_q, evidence_id, initial_state or {}, category=category)
+                async_q.flush(timeout_sec=1.5)
+                async_q.stop(timeout_sec=0.5)
+                recorded = True
+                if self._stop.is_set() or category == "OBSTACLE_AVOIDED":
                     return
             self._abort.wait(self.POLL_INTERVAL_SEC)
 
-    def _record_obstruction(self, evidence_id: str, state: Optional[dict] = None) -> None:
+    def _enqueue_obstruction(
+        self,
+        async_q: AsyncEvidenceQueue,
+        evidence_id: str,
+        state: Optional[dict] = None,
+        *,
+        category: str = "OBSTACLE_AVOIDED",
+    ) -> None:
         state = state or {}
         observed_at = datetime.now(timezone.utc).isoformat()
         image: Optional[bytes] = None
@@ -150,25 +152,32 @@ class PatrolObstacleMonitor:
         confidence = None
         error = None
         try:
-            remaining = 12.0 if self.deadline is None else max(0.5, min(12.0, self.deadline - time.monotonic()))
-            capture = self.scanner.patrol_command("capture_obstacle", timeout_sec=remaining)
-            if capture.get("status") != "captured":
-                raise RuntimeError(str(capture.get("message") or "Camera capture failed"))
-            image = base64.b64decode(capture.get("image_base64", ""), validate=True)
+            capture = self.scanner.patrol_command("latest_perception", timeout_sec=1.5)
+            if capture.get("status") not in {"ok", "captured"}:
+                capture = self.scanner.patrol_command("capture_obstacle", timeout_sec=3.0)
+            if capture.get("image_base64"):
+                image = base64.b64decode(capture.get("image_base64", ""), validate=True)
             error = capture.get("model_error")
         except Exception as exc:
             error = f"Camera capture failed ({type(exc).__name__})."
         name = label or "không xác định"
-        self.uploader.timeout_sec = 12.0 if self.deadline is None else max(0.5, min(12.0, self.deadline - time.monotonic()))
-        result = self.uploader.upload_and_record(
-            evidence_id=evidence_id, evidence_type="OBSERVATION", path_id=self.path_id,
-            image=image, observed_at_utc=observed_at, category="OBSTACLE", severity="HIGH",
-            message=f"Robot gặp vật cản: {name}.", notify_librarian=True,
-            object_label=label, confidence=confidence, sensor_sources=state.get("sources") or [],
-            robot_pose=state.get("pose"), classification_error=error,
-        )
-        if result.get("upload_status") != "UPLOADED":
-            self.last_error = str(result.get("upload_error") or "Patrol image was not stored.")
+        severity = "HIGH" if category == "OBSTACLE_BLOCKING" else "MEDIUM"
+        async_q.enqueue({
+            "evidence_id": evidence_id,
+            "evidence_type": "OBSERVATION",
+            "path_id": self.path_id,
+            "image": image,
+            "observed_at_utc": observed_at,
+            "category": category,
+            "severity": severity,
+            "message": f"Robot gặp vật cản: {name}.",
+            "notify_librarian": category == "OBSTACLE_BLOCKING",
+            "object_label": label,
+            "confidence": confidence,
+            "sensor_sources": state.get("sources") or [],
+            "robot_pose": state.get("pose"),
+            "classification_error": error,
+        })
 
     @staticmethod
     def _endpoint_id(waypoint: Any) -> Optional[str]:

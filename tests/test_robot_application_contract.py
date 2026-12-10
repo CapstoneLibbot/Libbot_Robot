@@ -133,6 +133,91 @@ class RobotApplicationContractTests(unittest.TestCase):
         ros_node.get_patrol_obstacle_state.return_value = {"blocked": False, "blocked_directions": [], "pose": {"x": 1.0}}
         self.assertTrue(app.patrol_skill._obstacle_monitor.wait_for_clear(timeout_sec=0.3))
 
+    def test_flexible_patrol_workflow_contract_end_to_end(self):
+        app, mqtt, ros_node = self._make_app()
+        ros_node.get_patrol_obstacle_state.return_value = {"blocked": False, "blocked_directions": [], "pose": {"x": 1.0, "y": 2.0}}
+        app.navigator.navigate = MagicMock(return_value={"move_status": "COMPLETED"})
+
+        def fake_rpc(operation, payload, timeout=10.0):
+            if operation != "patrol.action":
+                return {}
+            action = payload.get("action")
+            if action == "PATROL_SCOPE":
+                return {"action_status": "SUCCEEDED", "data": {"map_id": "m1", "target_endpoints": ["ep1"]}}
+            if action == "BUILD_PATROL_COVERAGE_PLAN":
+                return {
+                    "action_status": "SUCCEEDED",
+                    "data": {
+                        "current_path": {
+                            "path_id": "p1",
+                            "from_endpoint": {"endpoint_id": "ep0", "name": "Start"},
+                            "target": {"endpoint_id": "ep1", "name": "Zone A", "x": 2.0, "y": 3.0, "theta": 0.0},
+                        },
+                        "remaining_paths": [{"path_id": "p1"}],
+                        "remaining_paths_count": 1,
+                        "total_paths": 1,
+                    },
+                }
+            if action == "UPDATE_PATH_COVERAGE":
+                return {"action_status": "SUCCEEDED", "data": {"remaining_paths": [], "remaining_paths_count": 0, "coverage": {"done": 1}}}
+            return {"action_status": "SUCCEEDED", "data": {"ok": True}}
+
+        mqtt.request_operation.side_effect = fake_rpc
+
+        ack = app.handle_command({
+            "command": "start_workflow",
+            "execution_id": "exec-patrol-1",
+            "job_id": "job-1",
+            "initial_context": {"job_id": "job-1", "runtime_id": "real", "execution_id": "exec-patrol-1", "map_id": "m1", "target_endpoints": ["ep1"]},
+            "steps": [
+                {
+                    "id": "P10", "type": "PROCESS_DATA", "name": "PATROL_SCOPE",
+                    "params": {"operation": "patrol.action", "action": "PATROL_SCOPE", "payload": {"map_id": "${map_id}"}},
+                    "output_mapping": {"data.map_id": "map_id", "data.target_endpoints": "target_endpoints"},
+                    "transitions": {"on_success": "P20"},
+                },
+                {
+                    "id": "P20", "type": "PROCESS_DATA", "name": "BUILD_PLAN",
+                    "params": {"action": "BUILD_PATROL_COVERAGE_PLAN", "payload": {"map_id": "${map_id}"}},
+                    "output_mapping": {"data.current_path": "current_path", "data.remaining_paths_count": "remaining_paths_count"},
+                    "transitions": {"on_success": "P30"},
+                },
+                {
+                    "id": "P30", "type": "MOVE", "name": "MOVE_PATROL",
+                    "params": {"target": "${current_path.target}", "path_id": "${current_path.path_id}", "speed_mode": "PATROL", "obstacle_policy": "DETECT_AND_WAIT", "continue_on_failure": True},
+                    "output_mapping": {"observations": "observations", "move_status": "move_status", "final_pose": "current_pose"},
+                    "transitions": {"on_success": "P50"},
+                },
+                {
+                    "id": "P50", "type": "PROCESS_DATA", "name": "UPDATE_COVERAGE",
+                    "params": {"operation": "patrol.action", "action": "UPDATE_PATH_COVERAGE", "payload": {"path_id": "${current_path.path_id}", "move_status": "${move_status}"}},
+                    "output_mapping": {"data.remaining_paths_count": "remaining_paths_count"},
+                    "transitions": {"on_success": "P60"},
+                },
+                {
+                    "id": "P60", "type": "EVALUATE", "name": "CHECK_REMAINING",
+                    "params": {"left": "${remaining_paths_count}", "operator": "GREATER_THAN", "right": 0},
+                    "transitions": {"on_true": "P20", "on_false": "P90"},
+                },
+                {"id": "P90", "type": "END", "name": "DONE", "result_status": "SUCCEEDED"},
+            ],
+        })
+        self.assertEqual(ack["status"], "accepted")
+
+        deadline = time.monotonic() + 2.0
+        snap = None
+        while time.monotonic() < deadline:
+            snap = app.workflow_runner.get_execution("exec-patrol-1")
+            if snap["execution"]["status"] == "completed":
+                break
+            time.sleep(0.01)
+
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["execution"]["finalStatus"], "COMPLETED")
+        app.navigator.navigate.assert_called_once()
+        called_actions = [c.args[1]["action"] for c in mqtt.request_operation.call_args_list if c.args[0] == "patrol.action"]
+        self.assertEqual(called_actions, ["PATROL_SCOPE", "BUILD_PATROL_COVERAGE_PLAN", "UPDATE_PATH_COVERAGE"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,59 @@ import urllib.request
 from typing import Any, Callable, Dict, Optional
 
 
+def build_patrol_evidence_payload(
+    *,
+    job_id: str,
+    runtime_id: str,
+    execution_id: str,
+    evidence_id: str,
+    evidence_type: str,
+    path_id: Optional[str],
+    image: Optional[bytes],
+    observed_at_utc: str,
+    category: Optional[str] = None,
+    severity: Optional[str] = None,
+    endpoint_id: Optional[str] = None,
+    endpoint_name: Optional[str] = None,
+    message: Optional[str] = None,
+    notify_librarian: bool = False,
+    object_label: Optional[str] = None,
+    confidence: Optional[float] = None,
+    sensor_sources: Optional[list[str]] = None,
+    robot_pose: Optional[Dict[str, Any]] = None,
+    object_pose: Optional[Dict[str, Any]] = None,
+    qr_code: Optional[str] = None,
+    classification_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a PatrolEvidenceRequest JSON payload matching Libbot_BE's contract."""
+    upload_status = "UPLOADED" if image is not None else "FAILED"
+    payload: Dict[str, Any] = {
+        "jobId": job_id,
+        "runtimeId": runtime_id,
+        "executionId": execution_id,
+        "pathId": path_id,
+        "evidenceId": evidence_id,
+        "evidenceType": evidence_type,
+        "endpointId": endpoint_id,
+        "endpointName": endpoint_name,
+        "category": category,
+        "severity": severity,
+        "observedAtUtc": observed_at_utc,
+        "uploadStatus": upload_status,
+        "imageBase64": base64.b64encode(image).decode("ascii") if image is not None else None,
+        "message": message,
+        "notifyLibrarian": notify_librarian,
+        "objectLabel": object_label,
+        "confidence": confidence,
+        "sensorSources": sensor_sources,
+        "robotPose": robot_pose,
+        "objectPose": object_pose,
+        "qrCode": qr_code,
+        "classificationError": classification_error,
+    }
+    return payload
+
+
 class PatrolEvidenceUploader:
     """Sends JPEG evidence to the backend, which stores it in the private R2 bucket."""
 
@@ -44,34 +97,37 @@ class PatrolEvidenceUploader:
         confidence: Optional[float] = None,
         sensor_sources: Optional[list[str]] = None,
         robot_pose: Optional[Dict[str, Any]] = None,
+        object_pose: Optional[Dict[str, Any]] = None,
+        qr_code: Optional[str] = None,
         classification_error: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not self.backend_base_url or not self.job_id or not self.execution_id:
             raise ValueError("Patrol evidence requires backend, job and execution identifiers.")
 
         upload_status = "UPLOADED" if image is not None else "FAILED"
-        metadata = {
-            "jobId": self.job_id,
-            "runtimeId": self.runtime_id,
-            "executionId": self.execution_id,
-            "pathId": path_id,
-            "evidenceId": evidence_id,
-            "evidenceType": evidence_type,
-            "endpointId": endpoint_id,
-            "endpointName": endpoint_name,
-            "category": category,
-            "severity": severity,
-            "observedAtUtc": observed_at_utc,
-            "uploadStatus": upload_status,
-            "imageBase64": base64.b64encode(image).decode("ascii") if image is not None else None,
-            "message": message,
-            "notifyLibrarian": notify_librarian,
-            "objectLabel": object_label,
-            "confidence": confidence,
-            "sensorSources": sensor_sources,
-            "robotPose": robot_pose,
-            "classificationError": classification_error,
-        }
+        metadata = build_patrol_evidence_payload(
+            job_id=self.job_id,
+            runtime_id=self.runtime_id,
+            execution_id=self.execution_id,
+            evidence_id=evidence_id,
+            evidence_type=evidence_type,
+            path_id=path_id,
+            image=image,
+            observed_at_utc=observed_at_utc,
+            category=category,
+            severity=severity,
+            endpoint_id=endpoint_id,
+            endpoint_name=endpoint_name,
+            message=message,
+            notify_librarian=notify_librarian,
+            object_label=object_label,
+            confidence=confidence,
+            sensor_sources=sensor_sources,
+            robot_pose=robot_pose,
+            object_pose=object_pose,
+            qr_code=qr_code,
+            classification_error=classification_error,
+        )
         recorded = self._json_request(
             f"{self.backend_base_url}/api/workflow-data/patrol/evidence",
             method="POST",

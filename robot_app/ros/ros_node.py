@@ -39,6 +39,8 @@ class RosRuntimeNode:
         self._initialpose_pub: Any = None
         self._nav_action_client: Any = None
         self._global_loc_client: Any = None
+        self._amcl_state_client: Any = None
+        self._nomotion_update_client: Any = None
         self._save_map_client: Any = None
 
     @property
@@ -82,6 +84,12 @@ class RosRuntimeNode:
         self._initialpose_pub = self._node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
         self._nav_action_client = ActionClient(self._node, NavigateToPose, "navigate_to_pose", callback_group=cb_group)
         self._global_loc_client = self._node.create_client(Empty, "/reinitialize_global_localization", callback_group=cb_group)
+        self._nomotion_update_client = self._node.create_client(Empty, "/request_nomotion_update", callback_group=cb_group)
+        try:
+            from lifecycle_msgs.srv import GetState
+            self._amcl_state_client = self._node.create_client(GetState, "/amcl/get_state", callback_group=cb_group)
+        except ImportError:
+            self._amcl_state_client = None
         try:
             from slam_toolbox.srv import SaveMap
             self._save_map_client = self._node.create_client(SaveMap, "/slam_toolbox/save_map", callback_group=cb_group)
@@ -96,7 +104,7 @@ class RosRuntimeNode:
         sensor_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
         self._node.create_subscription(Odometry, "/odom", self._handle_odom, 20, callback_group=cb_group)
         self._node.create_subscription(BatteryState, "/battery_state", self._handle_battery, 10, callback_group=cb_group)
-        self._node.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self._handle_amcl_pose, 10, callback_group=cb_group)
+        self._node.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self._handle_amcl_pose, map_qos, callback_group=cb_group)
         self._node.create_subscription(Path, "/plan", self._handle_plan, 10, callback_group=cb_group)
         self._node.create_subscription(OccupancyGrid, "/map", self._handle_map, map_qos, callback_group=cb_group)
         self._node.create_subscription(LaserScan, "/scan", self._handle_scan, sensor_qos, callback_group=cb_group)
@@ -170,6 +178,59 @@ class RosRuntimeNode:
         msg.pose.covariance[35] = 0.0685
         self._initialpose_pub.publish(msg)
         return True
+
+    def wait_for_amcl_active(self, timeout_sec: float = 20.0) -> bool:
+        """Wait until AMCL lifecycle node reaches PRIMARY_STATE_ACTIVE (id=3)."""
+        if self._amcl_state_client is None:
+            time.sleep(min(4.0, max(0.5, float(timeout_sec))))
+            return False
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        try:
+            from lifecycle_msgs.srv import GetState
+        except ImportError:
+            return False
+        while time.monotonic() < deadline and self._running:
+            if self._amcl_state_client.wait_for_service(timeout_sec=0.5):
+                try:
+                    future = self._amcl_state_client.call_async(GetState.Request())
+                    done_at = time.monotonic() + 1.0
+                    while not future.done() and time.monotonic() < done_at:
+                        time.sleep(0.05)
+                    if future.done():
+                        res = future.result()
+                        if res is not None and getattr(res.current_state, "id", 0) == 3:
+                            return True
+                except Exception:
+                    pass
+            time.sleep(0.3)
+        return False
+
+    def request_nomotion_update(
+        self,
+        count: int = 10,
+        interval_sec: float = 0.3,
+        stop_when: Optional[Callable[[], bool]] = None,
+    ) -> int:
+        """Trigger AMCL particle filter updates while the robot is stationary."""
+        if self._nomotion_update_client is None:
+            return 0
+        if not self._nomotion_update_client.wait_for_service(timeout_sec=2.0):
+            return 0
+        from std_srvs.srv import Empty
+        sent = 0
+        for _ in range(max(1, int(count))):
+            if stop_when is not None and stop_when():
+                break
+            try:
+                future = self._nomotion_update_client.call_async(Empty.Request())
+                done_at = time.monotonic() + 1.0
+                while not future.done() and time.monotonic() < done_at:
+                    time.sleep(0.05)
+                sent += 1
+            except Exception:
+                break
+            time.sleep(max(0.05, float(interval_sec)))
+        return sent
 
     def save_map(self, file_path: str, *, timeout_sec: float = 10.0) -> bool:
         if self._save_map_client is None:

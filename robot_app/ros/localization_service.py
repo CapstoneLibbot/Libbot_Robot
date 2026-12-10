@@ -9,9 +9,9 @@ from typing import Any, Dict, Optional
 class LocalizationService:
     """Manages AMCL localization state, stability checks, and global localization recovery."""
 
-    MIN_STABLE_SAMPLES = 5
-    MAX_XY_VARIANCE = 0.04
-    MAX_YAW_VARIANCE = 0.03
+    MIN_STABLE_SAMPLES = 3
+    MAX_XY_VARIANCE = 0.08
+    MAX_YAW_VARIANCE = 0.08
     MAX_SAMPLE_POSITION_SPREAD_M = 0.10
     MAX_SAMPLE_YAW_SPREAD_RAD = 0.15
 

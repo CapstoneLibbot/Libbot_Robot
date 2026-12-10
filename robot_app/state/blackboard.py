@@ -4,6 +4,23 @@ from dataclasses import dataclass, field
 import threading
 from typing import Any, Dict
 
+_MISSING = object()
+
+
+def resolve_path(data: Any, path: str, default: Any = None) -> Any:
+    """Resolve a flat key or dot-separated path against nested dicts."""
+    if not path:
+        return default
+    if isinstance(data, dict) and path in data:
+        return data[path]
+    current = data
+    for part in path.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return default
+    return current
+
 
 @dataclass
 class Blackboard:
@@ -30,10 +47,11 @@ class Blackboard:
     def get(self, key: str, default: Any = None) -> Any:
         with self.lock:
             if str(key).startswith("_"):
-                return self.internal_state.get(key, default)
-            if key in self.public_vars:
-                return self.public_vars[key]
-            return self.internal_state.get(key, default)
+                return resolve_path(self.internal_state, key, default)
+            found = resolve_path(self.public_vars, key, _MISSING)
+            if found is not _MISSING:
+                return found
+            return resolve_path(self.internal_state, key, default)
 
     def set_internal(self, key: str, value: Any) -> None:
         with self.lock:
