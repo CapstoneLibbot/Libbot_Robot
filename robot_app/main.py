@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Dict, Optional
 from urllib import request
@@ -107,6 +108,8 @@ class RobotApplication:
         self._error: Optional[str] = None
         self._low_battery_threshold_pct = float(self.settings.get("low_battery_threshold_pct", 15.0))
         self._active_workflow_is_auto_charge = False
+        self._last_pose_save_monotonic = 0.0
+        self._nav_bootstrap_seq = 0
 
         self.ros_node = ros_node if ros_node is not None else RosRuntimeNode(
             use_sim_time=self.use_sim_time,
@@ -230,12 +233,110 @@ class RobotApplication:
             self.localization.set_state("LOCALIZED")
             if self.mode_machine.mode == RobotMode.IDLE:
                 self.mode_machine.transition(RobotMode.READY, reason="amcl_localized", force=True)
+            self._save_pose_state(sample["x"], sample["y"], sample["yaw"])
         elif self.localization.needs_global_recovery(
             cov_x=sample["cov_x"],
             cov_y=sample["cov_y"],
             cov_yaw=sample["cov_yaw"],
         ):
             self.localization.trigger_global_localization()
+
+    def _pose_state_file(self) -> Path:
+        return self.zone_builder.maps_dir / ".robot_pose_state.json"
+
+    def _save_pose_state(self, x: float, y: float, theta: float) -> None:
+        now = time.monotonic()
+        if now - self._last_pose_save_monotonic < 5.0:
+            return
+        self._last_pose_save_monotonic = now
+        try:
+            self.zone_builder.maps_dir.mkdir(parents=True, exist_ok=True)
+            self._pose_state_file().write_text(
+                json.dumps({"map_id": self._active_map_id, "x": x, "y": y, "theta": theta}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _load_pose_state(self) -> Optional[Dict[str, Any]]:
+        try:
+            raw = self._pose_state_file().read_text(encoding="utf-8")
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("map_id") == self._active_map_id:
+                return {"x": float(data["x"]), "y": float(data["y"]), "theta": float(data["theta"])}
+        except Exception:
+            pass
+        return None
+
+    def _zone_counts_by_type(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for zone in self._active_zones:
+            ztype = str(zone["zone_type"]).upper()
+            counts[ztype] = counts.get(ztype, 0) + 1
+        return counts
+
+    def _sync_map_from_backend(self, map_id: str, yaml_filename: str) -> Optional[Path]:
+        if self.mqtt is None or not hasattr(self.mqtt, "request_operation"):
+            return None
+        try:
+            resp = self.mqtt.request_operation("maps.get", {"id": map_id}, timeout=8.0)
+            if not isinstance(resp, dict):
+                return None
+            raw_data = resp.get("mapData") or resp.get("data")
+            if isinstance(raw_data, str):
+                raw_data = json.loads(raw_data)
+            if not isinstance(raw_data, dict):
+                return None
+            width = int(raw_data.get("width") or resp.get("width") or 0)
+            height = int(raw_data.get("height") or resp.get("height") or 0)
+            resolution = float(raw_data.get("resolution") or 0.05)
+            cells = raw_data.get("data") or raw_data.get("cells")
+            if width <= 0 or height <= 0 or not isinstance(cells, list) or len(cells) < width * height:
+                return None
+
+            origin = raw_data.get("origin") or [0.0, 0.0, 0.0]
+            if isinstance(origin, dict):
+                ox, oy, oyaw = float(origin.get("x", 0.0)), float(origin.get("y", 0.0)), float(origin.get("theta", 0.0))
+            else:
+                ox = float(origin[0]) if len(origin) > 0 else 0.0
+                oy = float(origin[1]) if len(origin) > 1 else 0.0
+                oyaw = float(origin[2]) if len(origin) > 2 else 0.0
+
+            self.zone_builder.maps_dir.mkdir(parents=True, exist_ok=True)
+            stem = Path(yaml_filename).stem
+            pgm_path = self.zone_builder.maps_dir / f"{stem}.pgm"
+            yaml_path = self.zone_builder.maps_dir / f"{stem}.yaml"
+
+            # Convert ROS occupancy (-1 unknown, 0 free, 100 occupied) to PGM (flipped Y).
+            pixels = bytearray(width * height)
+            for row in range(height):
+                src_row = height - 1 - row
+                src_off = src_row * width
+                dst_off = row * width
+                for col in range(width):
+                    v = int(cells[src_off + col])
+                    if v < 0:
+                        pixels[dst_off + col] = 205
+                    elif v >= 65:
+                        pixels[dst_off + col] = 0
+                    else:
+                        pixels[dst_off + col] = 254
+
+            header = f"P5\n{width} {height}\n255\n".encode("ascii")
+            pgm_path.write_bytes(header + bytes(pixels))
+            yaml_path.write_text(
+                f"image: {pgm_path.name}\n"
+                f"mode: trinary\n"
+                f"resolution: {resolution}\n"
+                f"origin: [{ox}, {oy}, {oyaw}]\n"
+                f"negate: 0\n"
+                f"occupied_thresh: 0.65\n"
+                f"free_thresh: 0.25\n",
+                encoding="utf-8",
+            )
+            return yaml_path
+        except Exception:
+            return None
 
     def _build_telemetry_payload(self, now: float) -> Dict[str, Any]:
         battery = self.ros_node.get_battery_for_telemetry(now)
@@ -367,14 +468,24 @@ class RobotApplication:
         self._wait_endpoint = payload.get("wait_endpoint")
         zones = payload.get("zones") or []
         self._active_zones = self.zone_builder.normalize_zones(zones)
+        zone_counts_by_type = self._zone_counts_by_type()
+
         map_path_raw = payload.get("map_path")
-        mask_paths: Dict[str, Path] = {}
+        launched_nav = False
         if map_path_raw:
             candidate = Path(str(map_path_raw))
+            if not candidate.is_file():
+                alt = self.zone_builder.maps_dir / candidate.name
+                if alt.is_file():
+                    candidate = alt
+            if not candidate.is_file() and self._active_map_id:
+                synced = self._sync_map_from_backend(self._active_map_id, candidate.name)
+                if synced is not None and synced.is_file():
+                    candidate = synced
             if candidate.is_file():
                 self._active_map_path = candidate
                 mask_paths, _, _ = self.zone_builder.write_masks(candidate, self._active_zones)
-                if payload.get("launch", False):
+                if payload.get("launch", True):
                     cmd = [
                         "ros2", "launch", "libot_bringup", "navigation.launch.py",
                         f"map:={candidate}",
@@ -385,10 +496,56 @@ class RobotApplication:
                     if "speed" in mask_paths:
                         cmd.append(f"speed_mask:={mask_paths['speed']}")
                     self.process_manager.start("navigation", cmd)
+                    launched_nav = True
+
         self.mode_machine.transition(RobotMode.READY, reason="start_navigation_mode", force=True)
-        return {"status": "accepted", "map_id": self._active_map_id, "zones_count": len(self._active_zones)}
+        if launched_nav and payload.get("auto_localize", True):
+            self._nav_bootstrap_seq += 1
+            seq = self._nav_bootstrap_seq
+            threading.Thread(
+                target=self._auto_localize_after_nav_start,
+                args=(seq, payload.get("initial_pose")),
+                daemon=True,
+            ).start()
+
+        return {
+            "status": "accepted",
+            "map_id": self._active_map_id,
+            "zone_count": len(self._active_zones),
+            "zone_counts_by_type": zone_counts_by_type,
+            "zones_count": len(self._active_zones),
+        }
+
+    def _auto_localize_after_nav_start(self, seq: int, explicit_pose: Optional[Dict[str, Any]]) -> None:
+        # Wait briefly for Nav2/AMCL to come up, then seed initial pose automatically.
+        time.sleep(4.0)
+        if seq != self._nav_bootstrap_seq or self.localization.state == "LOCALIZED":
+            return
+        pose = explicit_pose or self._load_pose_state() or self._resolve_wait_endpoint()
+        if isinstance(pose, dict):
+            x = float(pose.get("x", pose.get("positionX", 0.0)))
+            y = float(pose.get("y", pose.get("positionY", 0.0)))
+            theta = float(pose.get("theta", 0.0))
+            self.localization.reset_samples()
+            self.localization.set_state("LOCALIZING")
+            self.ros_node.publish_initial_pose(x, y, theta)
+        else:
+            self.localization.trigger_global_localization()
+
+        # If AMCL hasn't converged after 8s, trigger global localization + gentle in-place turn.
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if seq != self._nav_bootstrap_seq or self.localization.state == "LOCALIZED":
+                return
+            time.sleep(0.5)
+        if seq == self._nav_bootstrap_seq and self.localization.state != "LOCALIZED":
+            self.localization.trigger_global_localization()
+            self.ros_node.publish_manual_velocity(0.0, 0.0, 0.35)
+            time.sleep(2.5)
+            self.ros_node.publish_manual_velocity(0.0, 0.0, 0.0)
 
     def _cmd_stop_navigation_mode(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._nav_bootstrap_seq += 1
         self.nav2_client.cancel_active()
         self.process_manager.stop("navigation")
         self.localization.set_state("UNLOCALIZED")
@@ -397,7 +554,15 @@ class RobotApplication:
 
     def _cmd_update_navigation_zones(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._active_zones = self.zone_builder.normalize_zones(payload.get("zones") or [])
-        return {"status": "accepted", "zones_count": len(self._active_zones)}
+        if self._active_map_path is not None and self._active_map_path.is_file():
+            self.zone_builder.write_masks(self._active_map_path, self._active_zones)
+        zone_counts_by_type = self._zone_counts_by_type()
+        return {
+            "status": "accepted",
+            "zone_count": len(self._active_zones),
+            "zone_counts_by_type": zone_counts_by_type,
+            "zones_count": len(self._active_zones),
+        }
 
     def _cmd_set_initial_pose(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         pose = payload.get("pose") or {}
