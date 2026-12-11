@@ -592,6 +592,12 @@ def main() -> None:
     parser.add_argument("--patrol-rearm-clear-sec", type=float, default=2.0)
     args = parser.parse_args()
 
+    try:
+        from hardware.shelf_vision import _get_onnx_session
+        _get_onnx_session()
+    except Exception:
+        pass
+
     camera = CameraFrames(fps=args.stream_fps,
                           patrol_threshold=args.patrol_threshold, patrol_consecutive_frames=args.patrol_consecutive_frames,
                           patrol_rearm_clear_sec=args.patrol_rearm_clear_sec)

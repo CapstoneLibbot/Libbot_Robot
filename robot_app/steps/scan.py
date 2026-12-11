@@ -337,7 +337,8 @@ class ScanStep(BaseStep):
             }
 
         step_width_m = max(0.15, float(self.config.get("step_width_m", 0.35)))
-        settle_sec = max(0.0, float(self.config.get("settle_ms", 350)) / 1000.0)
+        settle_sec = max(0.7, float(self.config.get("settle_ms", 700)) / 1000.0)
+        burst_frames = max(1, int(self.config.get("burst_frames", 3)))
         length = math.hypot(ex - sx, ey - sy)
         segments = 1 if length < 0.05 else max(1, math.ceil(length / step_width_m) + 1)
 
@@ -409,12 +410,23 @@ class ScanStep(BaseStep):
                     missing_qr_books=missing_qr_books,
                 )
 
-        use_continuous_sweep = (
-            bool(self.config.get("continuous", True))
-            and length >= 0.05
-            and shelf_motion is not None
-            and hasattr(shelf_motion, "sweep_along_shelf")
-        )
+        def _inspect_burst(seg_number: int) -> None:
+            for attempt in range(burst_frames):
+                if context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
+                    return
+                prev_qrs = len(seen_qrs)
+                insp = self._inspect_live_frame(
+                    save_raw_dir=dataset_dir if save_dataset and attempt == 0 else None,
+                    file_prefix=f"{shelf_code}_seg{seg_number}",
+                )
+                _process_inspection(insp, seg_number)
+                # Stop early once we already have QR hits and an additional frame finds nothing new
+                if attempt >= 1 and len(seen_qrs) > 0 and len(seen_qrs) == prev_qrs:
+                    break
+                if attempt + 1 < burst_frames:
+                    time.sleep(0.15)
+
+        use_continuous_sweep = False
 
         if use_continuous_sweep:
             # Capture initial frame at start_endpoint before moving
@@ -541,11 +553,7 @@ class ScanStep(BaseStep):
                 if settle_sec > 0:
                     time.sleep(settle_sec)
 
-                inspection = self._inspect_live_frame(
-                    save_raw_dir=dataset_dir if save_dataset else None,
-                    file_prefix=f"{shelf_code}_seg{seg_idx + 1}",
-                )
-                _process_inspection(inspection, seg_idx + 1)
+                _inspect_burst(seg_idx + 1)
                 segments_completed = seg_idx + 1
             reached_end = segments_completed >= segments
 
