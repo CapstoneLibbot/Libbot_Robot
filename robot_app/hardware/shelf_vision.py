@@ -60,7 +60,7 @@ def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) 
 def _detect_books_onnx(
     rgb: np.ndarray,
     tiers: Dict[str, Any],
-    conf_thresh: float = 0.50,
+    conf_thresh: float = 0.35,
 ) -> Optional[List[Dict[str, Any]]]:
     session = _get_onnx_session()
     if session is None:
@@ -499,6 +499,43 @@ def _decode_qr_with_cv2(rgb_crop: np.ndarray) -> List[Dict[str, Any]]:
     return found
 
 
+def _decode_upscaled_region(
+    pil_full: Image.Image,
+    cx1: int,
+    cy1: int,
+    cx2: int,
+    cy2: int,
+    divider_y: int,
+    encoding: str,
+) -> List[Dict[str, Any]]:
+    crop = pil_full.crop((cx1, cy1, cx2, cy2))
+    gray_crop = ImageOps.autocontrast(ImageOps.grayscale(crop), cutoff=1)
+    sharpened = gray_crop.filter(ImageFilter.SHARPEN)
+    enhanced = ImageEnhance.Contrast(sharpened).enhance(1.6)
+    upscaled = enhanced.resize((enhanced.width * 2, enhanced.height * 2), Image.Resampling.BICUBIC)
+    hits = _decode_qr_with_pyzbar(upscaled, encoding)
+    if not hits:
+        hits = _decode_qr_with_cv2(np.asarray(upscaled.convert("RGB")))
+    results: List[Dict[str, Any]] = []
+    for hit in hits:
+        hx = cx1 + int((hit["left"] + hit["width"] / 2) * 0.5)
+        hy = cy1 + int((hit["top"] + hit["height"] / 2) * 0.5)
+        results.append({
+            "qr_code": hit["qr_code"],
+            "center_x": hx,
+            "center_y": hy,
+            "rect": [
+                cx1 + int(hit["left"] * 0.5),
+                cy1 + int(hit["top"] * 0.5),
+                cx1 + int((hit["left"] + hit["width"]) * 0.5),
+                cy1 + int((hit["top"] + hit["height"]) * 0.5),
+            ],
+            "level_number": 2 if hy < divider_y else 1,
+            "qr_tilt_deg": float(hit.get("qr_tilt_deg", 0.0)),
+        })
+    return results
+
+
 def _decode_qrs_multi_stage(
     rgb: np.ndarray,
     books: List[Dict[str, Any]],
@@ -532,34 +569,18 @@ def _decode_qrs_multi_stage(
         pad_bottom = max(28, int((y2 - y1) * 0.48))
         cx1, cy1 = max(0, x1 - pad_x), max(0, y1 - pad_top)
         cx2, cy2 = min(w, x2 + pad_x), min(h, y2 + pad_bottom)
-        crop = pil_full.crop((cx1, cy1, cx2, cy2))
-        gray_crop = ImageOps.autocontrast(ImageOps.grayscale(crop), cutoff=1)
-        sharpened = gray_crop.filter(ImageFilter.SHARPEN)
-        enhanced = ImageEnhance.Contrast(sharpened).enhance(1.6)
-        upscaled = enhanced.resize((enhanced.width * 2, enhanced.height * 2), Image.Resampling.BICUBIC)
+        raw_hits.extend(_decode_upscaled_region(pil_full, cx1, cy1, cx2, cy2, divider_y, encoding))
 
-        crop_hits = _decode_qr_with_pyzbar(upscaled, encoding)
-        scale_back = 0.5
-        if not crop_hits:
-            crop_hits = _decode_qr_with_cv2(rgb[cy1:cy2, cx1:cx2])
-            scale_back = 1.0
-
-        for hit in crop_hits:
-            hx = cx1 + int((hit["left"] + hit["width"] / 2) * scale_back)
-            hy = cy1 + int((hit["top"] + hit["height"] / 2) * scale_back)
-            raw_hits.append({
-                "qr_code": hit["qr_code"],
-                "center_x": hx,
-                "center_y": hy,
-                "rect": [
-                    cx1 + int(hit["left"] * scale_back),
-                    cy1 + int(hit["top"] * scale_back),
-                    cx1 + int((hit["left"] + hit["width"]) * scale_back),
-                    cy1 + int((hit["top"] + hit["height"]) * scale_back),
-                ],
-                "level_number": 2 if hy < divider_y else 1,
-                "qr_tilt_deg": float(hit.get("qr_tilt_deg", 0.0)),
-            })
+    # 3. Tier-strip fallback: if a tier had no detected book boxes or no QR hits yet
+    # (e.g. lying-down boxes missed by ONNX), upscale the full tier strip 2x.
+    for level_num, ty1, ty2 in ((2, 0, min(h, divider_y + 20)), (1, max(0, divider_y - 20), h)):
+        if ty2 - ty1 < 24:
+            continue
+        has_tier_books = any(b.get("level_number") == level_num for b in books)
+        has_tier_hits = any(item["level_number"] == level_num for item in raw_hits)
+        if has_tier_books and has_tier_hits:
+            continue
+        raw_hits.extend(_decode_upscaled_region(pil_full, 0, ty1, w, ty2, divider_y, encoding))
 
     deduped: Dict[Tuple[str, int], Dict[str, Any]] = {}
     for item in raw_hits:
