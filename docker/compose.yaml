@@ -40,7 +40,7 @@ services:
       - "/dev/snd:/dev/snd"
     command: >-
       bash -lc "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash &&
-      ros2 launch libot_bringup robot_control.launch.py"
+      ros2 launch libot_bringup robot_control.launch.py start_foxglove_bridge:=false"
 
   ros2-simulation:
     <<: *ros2-common
