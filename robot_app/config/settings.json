@@ -23,7 +23,7 @@
       "driver": "ros"
     },
     "inventory_scan": {
-      "require_lidar_shelf_alignment": false,
+      "require_lidar_shelf_alignment": true,
       "sweep_speed_mps": 0.14,
       "sweep_max_cross_track_m": 0.45,
       "speed_mps": 0.5,
@@ -35,7 +35,9 @@
       "segment_timeout_sec": 20,
       "shelf_clearance_m": 0.40,
       "shelf_clearance_tolerance_m": 0.03,
+      "shelf_heading_tolerance_rad": 0.03,
       "shelf_adjust_speed_mps": 0.05,
+      "shelf_adjust_angular_speed_radps": 0.15,
       "shelf_adjust_max_travel_m": 0.60,
       "shelf_adjust_timeout_sec": 30,
       "shelf_robot_footprint_m": [[0.165, 0.1825], [0.165, -0.1825], [-0.165, -0.1825], [-0.165, 0.1825]]

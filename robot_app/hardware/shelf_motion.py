@@ -231,6 +231,9 @@ class ShelfMotionController:
         from lifecycle_msgs.srv import GetState
 
         target, tolerance, speed, max_travel, timeout = self._shelf_settings()
+        heading_tolerance = float(self.settings.get("shelf_heading_tolerance_rad", 0.03))
+        min_angular = float(self.settings.get("min_angular_speed_radps", 0.08))
+        max_angular = float(self.settings.get("shelf_adjust_angular_speed_radps", 0.15))
         self.wait_stopped(context)
         start_pose = self._fresh_map_pose()
         node = rclpy.create_node(f"libot_shelf_align_{uuid.uuid4().hex[:8]}")
@@ -240,7 +243,7 @@ class ShelfMotionController:
         last_sequence = -1
         stable_since = None
         uncertain_since = None
-        last_sample_at, last_command_speed = None, 0.0
+        last_sample_at, last_linear_x, last_angular_z = None, 0.0, 0.0
         face_samples = deque(maxlen=9)
         last_pose = start_pose
         last_time = time.monotonic()
@@ -288,7 +291,7 @@ class ShelfMotionController:
                     if not _uncertain_shelf_face(exc):
                         raise
                     publisher.publish(Twist())
-                    last_command_speed = 0.0
+                    last_linear_x, last_angular_z = 0.0, 0.0
                     stable_since = None
                     face_samples.clear()
                     if uncertain_since is None:
@@ -301,7 +304,8 @@ class ShelfMotionController:
                 if sequence == last_sequence:
                     command = Twist()
                     if last_sample_at is not None and now - last_sample_at <= 0.25:
-                        command.linear.x = last_command_speed
+                        command.linear.x = last_linear_x
+                        command.angular.z = last_angular_z
                     publisher.publish(command)
                     continue
                 last_sequence = sequence
@@ -309,14 +313,17 @@ class ShelfMotionController:
                 face_samples.append(face)
                 consistent = _consistent_shelf_window(face_samples)
                 if not consistent:
-                    last_command_speed = 0.0
+                    last_linear_x, last_angular_z = 0.0, 0.0
                     stable_since = None
                     publisher.publish(Twist())
                     continue
                 clearance_samples = [item["clearance_m"] for item in consistent]
                 error = statistics.median(clearance_samples) - target
-                if abs(error) <= tolerance:
-                    last_command_speed = 0.0
+                median_nx = statistics.median(item.get("normal_x", 1.0) for item in consistent)
+                median_ny = statistics.median(item["normal_y"] for item in consistent)
+                heading_error = math.atan2(median_ny, median_nx)
+                if abs(heading_error) <= heading_tolerance and abs(error) <= tolerance:
+                    last_linear_x, last_angular_z = 0.0, 0.0
                     publisher.publish(Twist())
                     stable_since = stable_since or now
                     if now - stable_since >= 0.5:
@@ -333,13 +340,14 @@ class ShelfMotionController:
                             uncertain_since = time.monotonic()
                             continue
                         if (abs(verified["clearance_m"] - statistics.median(clearance_samples)) > 0.04
-                                or abs(verified["normal_y"] - statistics.median(item["normal_y"] for item in consistent)) > 0.1):
+                                or abs(verified["normal_y"] - median_ny) > 0.1):
                             stable_since = None
                             face_samples.clear()
                             continue
                         clearance_samples.append(verified["clearance_m"])
                         verified_clearance = statistics.median(clearance_samples)
-                        if abs(verified_clearance - target) > tolerance:
+                        verified_heading = math.atan2(verified["normal_y"], verified.get("normal_x", 1.0))
+                        if abs(verified_clearance - target) > tolerance or abs(verified_heading) > heading_tolerance:
                             stable_since = None
                             continue
                         context.set("inventory_shelf_clearance_m", verified_clearance)
@@ -348,6 +356,14 @@ class ShelfMotionController:
                         return {"clearance_m": verified_clearance, "pose": final_pose}
                     continue
                 stable_since = None
+                command = Twist()
+                if abs(heading_error) > heading_tolerance:
+                    command.angular.z = _bounded_correction(
+                        heading_error, heading_tolerance, 0.8, min_angular, max_angular
+                    )
+                    last_linear_x, last_angular_z = 0.0, command.angular.z
+                    publisher.publish(command)
+                    continue
                 if abs(error) / face["normal_x"] > max_travel - distance_travelled:
                     raise RuntimeError("Shelf alignment requires more than the travel limit.")
                 direction = math.copysign(1.0, error)
@@ -355,9 +371,8 @@ class ShelfMotionController:
                              "y": current["y"] + direction * speed * math.sin(current["yaw"])}
                 if self.gateway.navigation_zone_blocking_action("GOAL", projected):
                     raise RuntimeError("Shelf alignment enters a restricted navigation zone.")
-                command = Twist()
                 command.linear.x = direction * min(speed, max(0.01, abs(error) * 0.5))
-                last_command_speed = command.linear.x
+                last_linear_x, last_angular_z = command.linear.x, 0.0
                 publisher.publish(command)
             raise RuntimeError("Shelf alignment timed out.")
         finally:
