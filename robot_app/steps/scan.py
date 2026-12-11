@@ -421,7 +421,10 @@ class ScanStep(BaseStep):
                 return
             if new_contract and execution_mode != "sim":
                 tiers = inspection.get("tiers")
-                if not isinstance(tiers, dict) or tiers.get("coverage_complete") is not True:
+                if not isinstance(tiers, dict) or (
+                    tiers.get("coverage_complete") is not True
+                    and tiers.get("divider_source") != "red_bar"
+                ):
                     inspection_errors.append("Camera could not confirm both shelf levels are visible.")
                     return
             if new_contract and time.monotonic() - started_at > self.timeout_sec:

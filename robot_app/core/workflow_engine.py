@@ -307,6 +307,10 @@ class WorkflowEngine:
                         else:
                             detail = step_result.get("result", {})
                             execution["last_error"] = detail.get("message") or detail.get("error") or f"Step {step_result.get('step')} failed."
+                            print(
+                                f"[Workflow {job_id}] Step {execution.get('current_step')} ({step_result.get('step_type')}) FAILED: {execution['last_error']}",
+                                flush=True,
+                            )
                 self._publish_execution(
                     job_id,
                     "STEP_COMPLETED" if succeeded else "STEP_FAILED",
