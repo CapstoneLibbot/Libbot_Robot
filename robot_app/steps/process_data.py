@@ -24,7 +24,7 @@ class ProcessDataStep(BaseStep):
         self.operation = str(self.config.get("action", self.config.get("operation", "identity"))).upper()
         self.payload = self.config.get("payload", {})
         self.backend_base_url = self.config.get("backend_base_url")
-        self.timeout_sec = float(self.config.get("timeout_sec", 10))
+        self.timeout_sec = float(self.config.get("timeout_sec", 30))
         self.mqtt_transport = self.config.get("_mqtt_transport")
 
     def execute(self, context: RobotContext) -> Any:

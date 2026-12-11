@@ -293,6 +293,9 @@ class WorkflowEngine:
                 if step_result.get("result", {}).get("workflow_status") != "SUCCEEDED":
                     failed_step = failed_step or step_result.get("step")
                     failure_message = failure_message or step_result.get("result", {}).get("message") or "Workflow ended with a failure status."
+                else:
+                    failed_step = None
+                    failure_message = None
                 break
 
             next_id = self._next_step_id(step_def, step_result, succeeded)
