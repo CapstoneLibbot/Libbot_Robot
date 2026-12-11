@@ -68,7 +68,6 @@ class FlowOneEngineTests(unittest.TestCase):
         response = self.engine.handle_request({
             "command": "start_workflow",
             "job_id": "flow-1",
-            "initial_context": {"query": "robotics"},
             "steps": [
                 {
                     "id": "S190",
@@ -102,7 +101,6 @@ class FlowOneEngineTests(unittest.TestCase):
         response = self.engine.handle_request({
             "command": "start_workflow",
             "job_id": "book-flow-1",
-            "initial_context": {"book_id": "book-123"},
             "steps": [{
                 "id": "S30",
                 "name": "S30",
@@ -114,6 +112,8 @@ class FlowOneEngineTests(unittest.TestCase):
             }],
         })
         self.assertEqual("accepted", response["status"])
+
+        self.engine.context.set("book_id", "book-123")
 
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:

@@ -291,7 +291,10 @@ class WorkflowEngine:
             results.append(step_result)
             visited += 1
             succeeded = self._step_succeeded(step_result, step_def)
-            if succeeded and step_def.get("name") == "MOVE_TO_INVENTORY_SHELF" and self.context.get("inventory_scan_segments"):
+            move_params = step_def.get("params") if isinstance(step_def.get("params"), dict) else step_def
+            inventory_move = step_def.get("name") == "MOVE_TO_INVENTORY_SHELF" or (
+                step_def.get("type") == "MOVE" and move_params.get("target") == "${selected_shelf.start_endpoint}")
+            if succeeded and inventory_move and self.context.get("inventory_scan_segments"):
                 shelf = self.context.get("current_shelf") or {}
                 shelf_id = str(shelf.get("shelf_id", ""))
                 if shelf_id and shelf_id not in budgeted_shelves:
@@ -377,9 +380,12 @@ class WorkflowEngine:
         """Expand the backend's inventory scan into actual robot-side steps."""
         expanded = copy.deepcopy(steps)
         scan = next((s for s in expanded if isinstance(s, dict) and
-                     s.get("name") == "SCAN_QR_ON_BOTH_SHELF_LEVELS" and s.get("type") == "SCAN"), None)
+                     s.get("type") == "SCAN" and (s.get("name") == "SCAN_QR_ON_BOTH_SHELF_LEVELS"
+                         or (isinstance(s.get("params"), dict) and (s["params"].get("_inventory_shelf_scan")
+                             or s["params"].get("sweep_shelf"))))), None)
         move = next((s for s in expanded if isinstance(s, dict) and
-                     s.get("name") == "MOVE_TO_INVENTORY_SHELF" and s.get("type") == "MOVE"), None)
+                     s.get("type") == "MOVE" and (s.get("name") == "MOVE_TO_INVENTORY_SHELF"
+                         or (isinstance(s.get("params"), dict) and s["params"].get("target") == "${selected_shelf.start_endpoint}"))), None)
         if scan is None or move is None or not isinstance(scan.get("params"), dict):
             return expanded
         move_params = move.get("params") if isinstance(move.get("params"), dict) else move
@@ -904,8 +910,9 @@ class WorkflowEngine:
         job_id = str(request.get("job_id") or "").strip()
         if not job_id:
             return self._error("start_workflow requires job_id.", "INVALID_WORKFLOW")
-        context = request.get("initial_context", {})
-        workflow_type = str(request.get("workflow_type") or (context.get("workflow_type") if isinstance(context, dict) else "") or "").upper()
+        if "initial_context" in request:
+            return self._error("initial_context is not supported; put workflow data in step params.", "INVALID_WORKFLOW")
+        workflow_type = str(request.get("workflow_type") or "").upper()
         guidance = workflow_type in {"SEARCH_AND_GUIDE_TO_BOOK", "SEARCH_AND_GUIDE_TO_FACILITY"}
         if guidance:
             if any(
@@ -920,13 +927,20 @@ class WorkflowEngine:
         validation_error = self._validate_steps(steps)
         if validation_error:
             return self._error(validation_error, "INVALID_WORKFLOW")
-        initial_context = request.get("initial_context", {})
-        if not isinstance(initial_context, dict):
-            return self._error("initial_context must be an object.")
-        workflow_type = str(
-            request.get("workflow_type") or initial_context.get("workflow_type") or ""
-        ).upper()
-        execution_mode = str(request.get("execution_mode", "")).lower()
+        execution_mode = str(request.get("execution_mode") or getattr(self.mqtt_transport, "execution_mode", "")
+                             or os.getenv("LIBOT_EXECUTION_MODE") or self.settings.get("runtime", {}).get("id", "real")).lower()
+        runtime_context = {
+            "backend_base_url": str(os.getenv("LIBOT_BACKEND_URL") or request.get("backend_base_url") or ""),
+            "execution_mode": execution_mode,
+        }
+        # Preserve charging behavior for workflows using the current step contract.
+        if not workflow_type and any(str(step.get("type", "")).upper() == "NOTIFY"
+                                     and "điểm sạc" in str((step.get("params") or {}).get("content", "")).lower()
+                                     for step in steps if isinstance(step, dict)):
+            workflow_type = "ROBOT_RETURN_AND_CHARGING"
+        pose = getattr(self.runtime_gateway, "pose", None)
+        if isinstance(pose, dict) and "x" in pose and "y" in pose:
+            runtime_context["current_pose"] = {"x": pose["x"], "y": pose["y"], "theta": pose.get("theta", pose.get("yaw", 0.0))}
         if allow_safe_queue and execution_mode != "real":
             return self._error("Automatic charging is available only for the real runtime.")
 
@@ -963,14 +977,14 @@ class WorkflowEngine:
                 if current and current.get("status") in {"accepted", "running"}:
                     return self._error(f"Execution {job_id} is already running.")
                 self.context = RobotContext()
-                self.context.update_variables(initial_context)
+                self.context.update_variables(runtime_context)
                 self.context.set("job_id", job_id)
                 self.executions[job_id] = {
                     "status": "accepted",
                     "job_id": job_id,
                     "execution_mode": request.get("execution_mode", self.context.get("execution_mode")),
                     "workflow_type": workflow_type,
-                    "assigned_book_id": initial_context.get("book_id"),
+                    "assigned_book_id": None,
                     "current_step": None,
                     "current_step_name": None,
                     "current_step_type": None,

@@ -125,6 +125,22 @@ class ProcessDataStep(BaseStep):
                         "reportType": payload.get("report_type", "INVENTORY"),
                     },
                 )
+            elif self.operation == "ADVANCE_PATROL_ENDPOINT":
+                endpoints = payload.get("target_endpoints") if isinstance(payload, dict) else None
+                if not isinstance(endpoints, list) or not endpoints:
+                    raise ValueError("target_endpoints must be a non-empty list.")
+                if any(not isinstance(endpoint, dict) or not all(key in endpoint for key in ("endpoint_id", "x", "y", "theta")) for endpoint in endpoints):
+                    raise ValueError("Each patrol endpoint must contain endpoint_id, x, y and theta.")
+                with context.lock:
+                    visit_id = context.metadata.get("step_visit_id")
+                    if visit_id is not None and context.metadata.get("patrol_endpoint_visit_id") == visit_id:
+                        index = int(context.metadata["patrol_endpoint_index"])
+                    else:
+                        index = int(context.metadata.get("patrol_endpoint_index", -1)) + 1
+                        context.metadata["patrol_endpoint_index"] = index
+                        context.metadata["patrol_endpoint_visit_id"] = visit_id
+                data = {"selected_endpoint": endpoints[index] if index < len(endpoints) else None,
+                        "has_next": index < len(endpoints)}
             elif self.operation == "ADVANCE_INVENTORY_SCOPE":
                 shelves = payload.get("shelves") if isinstance(payload, dict) else None
                 mapping = self.config.get("output_mapping") or {}
