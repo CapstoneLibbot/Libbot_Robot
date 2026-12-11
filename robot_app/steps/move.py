@@ -351,7 +351,12 @@ class MoveStep(BaseStep):
         incident_latch = {}
         patrol_deadline = started_at + float(self.timeout_sec or 60.0)
         camera_config = self.config.get("_patrol_camera")
-        if (self.scan_while_moving or self.speed_mode == "PATROL") \
+        enable_obstacle_monitor = str(
+            os.getenv("LIBOT_PATROL_OBSTACLE_MONITOR")
+            or self.config.get("patrol_obstacle_monitor")
+            or ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        if enable_obstacle_monitor and (self.scan_while_moving or self.speed_mode == "PATROL") \
                 and str(context.get("execution_mode", "real")).lower() == "real" \
                 and self.runtime_gateway is not None \
                 and callable(getattr(self.runtime_gateway, "get_patrol_obstacle_state", None)):

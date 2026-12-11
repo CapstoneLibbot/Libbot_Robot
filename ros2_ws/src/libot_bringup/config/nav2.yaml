@@ -246,7 +246,7 @@ local_costmap:
           obstacle_min_range: 0.05
       range_layer:
         plugin: nav2_costmap_2d::RangeSensorLayer
-        enabled: true
+        enabled: false
         topics:
         - /range_limited/front
         - /range_limited/left
@@ -303,7 +303,7 @@ global_costmap:
           obstacle_min_range: 0.05
       range_layer:
         plugin: libot_range_layer::ExpiringRangeLayer
-        enabled: true
+        enabled: false
         topics:
         - /range_limited/front
         - /range_limited/left
