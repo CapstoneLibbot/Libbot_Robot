@@ -28,8 +28,12 @@ class NavigationController:
     def navigate(self, goal: Dict[str, Any]) -> Dict[str, Any]:
         started_at = time.monotonic()
         target = goal.get("target") or {}
-        timeout_sec = float(goal.get("timeout_sec") or 60.0)
-        deadline = min(started_at + timeout_sec, float(goal.get("deadline_monotonic") or float("inf")))
+        raw_timeout = goal.get("timeout_sec")
+        timeout_sec = float(raw_timeout) if raw_timeout is not None else None
+        deadline = min(
+            started_at + timeout_sec if timeout_sec is not None else float("inf"),
+            float(goal.get("deadline_monotonic") or float("inf")),
+        )
 
         if "x" not in target or "y" not in target:
             return self._result(
@@ -201,7 +205,9 @@ class NavigationController:
                     "FAILED",
                     result_code,
                     started_at,
-                    f"Navigation exceeded {timeout_sec} seconds.{detail}",
+                    f"Navigation exceeded {timeout_sec} seconds.{detail}"
+                    if timeout_sec is not None
+                    else f"Navigation timed out.{detail}",
                 )
 
             wrapped_result = result_future.result()
