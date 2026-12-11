@@ -438,3 +438,76 @@ def test_failed_second_shelf_never_sends_partial_scan(monkeypatch):
     assert result["status"] == "error"
     assert [call["payload"]["shelf_id"] for call in calls] == ["A"]
     assert result["results"][-1]["result"]["workflow_status"] == "FAILED"
+
+
+def test_remote_vision_mode_captures_and_posts_to_backend(monkeypatch):
+    import json
+    import socketserver
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    captured_commands = []
+    backend_requests = []
+
+    class ScannerHandler(socketserver.StreamRequestHandler):
+        def handle(self):
+            req = json.loads(self.rfile.readline().decode("utf-8"))
+            captured_commands.append(req["command"])
+            self.wfile.write((json.dumps({"status": "captured", "sequence": 7, "image_base64": "AQID"}) + "\n").encode("utf-8"))
+
+    class BackendHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            backend_requests.append((self.path, self.headers.get("Authorization"), body))
+            payload = json.dumps({
+                "status": "ok",
+                "tiers": {"coverage_complete": True},
+                "books": [{"qr_code": "QR-101", "level_number": 1, "is_tilted": True, "tilt_angle_deg": 15.0}],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):
+            pass
+
+    class FakeTransport:
+        def media_access_token(self):
+            return "jwt-robot-token"
+
+    scanner_server = socketserver.TCPServer(("127.0.0.1", 0), ScannerHandler)
+    backend_server = HTTPServer(("127.0.0.1", 0), BackendHandler)
+    t1 = threading.Thread(target=scanner_server.serve_forever, daemon=True)
+    t2 = threading.Thread(target=backend_server.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        monkeypatch.delenv("LIBOT_VISION_MODE", raising=False)
+        monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
+        context = RobotContext()
+        context.set("selected_shelf", shelf())
+        context.set("backend_base_url", f"http://127.0.0.1:{backend_server.server_port}")
+        step = ScanStep({
+            "device": f"imx500-tcp://127.0.0.1:{scanner_server.server_address[1]}",
+            "vision_mode": "remote",
+            "settle_ms": 0,
+            "_mqtt_transport": FakeTransport(),
+        })
+        result = step.execute(context)
+        assert result["scan_status"] == "COMPLETED"
+        assert captured_commands == ["capture"]
+        assert len(backend_requests) == 1
+        assert backend_requests[0][0] == "/api/workflow-data/inventory/inspect-frame"
+        assert backend_requests[0][1] == "Bearer jwt-robot-token"
+        assert backend_requests[0][2]["image_base64"] == "AQID"
+        assert result["scanned_items"] == [{"qr_code": "QR-101", "level_number": 1, "is_tilted": True}]
+    finally:
+        scanner_server.shutdown()
+        backend_server.shutdown()
+        t1.join(timeout=2)
+        t2.join(timeout=2)
+        scanner_server.server_close()
+        backend_server.server_close()

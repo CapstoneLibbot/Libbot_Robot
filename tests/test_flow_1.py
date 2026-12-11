@@ -1,6 +1,7 @@
 import sys
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -168,6 +169,66 @@ class FlowOneEngineTests(unittest.TestCase):
         self.assertEqual("error", result["status"])
         self.assertEqual(["S10", "S210"], [item["step"] for item in result["results"]])
         self.assertEqual("FAILED", result["results"][-1]["result"]["workflow_status"])
+
+    def test_guidance_wire_document_sequence_only_steps(self):
+        self.engine.context.set("execution_mode", "sim")
+        steps = [
+            {
+                "sequence": "1",
+                "type": "MOVE",
+                "params": {"target": {"x": 1.5, "y": 2.0, "theta": 0}},
+                "output_mapping": {"move_status": "move_status", "final_pose": "current_pose"},
+                "transitions": {"on_success": "2", "on_error": "4"},
+                "policy": {},
+            },
+            {
+                "sequence": "2",
+                "type": "NOTIFY",
+                "params": {"channel": "SPEAKER_TTS", "content": "Đã đến vị trí sách cần tìm."},
+                "output_mapping": {},
+                "transitions": {"on_success": "3", "on_error": "4"},
+                "policy": {},
+            },
+            {
+                "sequence": "3",
+                "type": "END",
+                "params": {"result_status": "SUCCEEDED", "message": "Đã dẫn đến vị trí sách."},
+                "output_mapping": {},
+                "transitions": {},
+                "policy": {},
+            },
+            {
+                "sequence": "4",
+                "type": "END",
+                "params": {"result_status": "FAILED", "message": "Không hoàn thành dẫn đường đến sách."},
+                "output_mapping": {},
+                "transitions": {},
+                "policy": {},
+            },
+        ]
+        with patch(
+            "steps.move.NavigationController.navigate",
+            return_value={
+                "move_status": "COMPLETED",
+                "final_pose": {"x": 1.5, "y": 2.0, "theta": 0.0},
+                "nav2_result_code": "SUCCEEDED",
+                "duration_ms": 1,
+            },
+        ):
+            result = self.engine.run_steps(steps)
+        self.assertEqual("ok", result["status"])
+        self.assertEqual(["1", "2", "3"], [item["step_id"] for item in result["results"]])
+        self.assertEqual("SUCCEEDED", result["results"][-1]["result"]["workflow_status"])
+        self.assertEqual("COMPLETED", self.engine.context.get("move_status"))
+        self.assertEqual({"x": 1.5, "y": 2.0, "theta": 0.0}, self.engine.context.get("current_pose"))
+
+        # Error branch should transition from sequence "1" to sequence "4".
+        failing_steps = [dict(step) for step in steps]
+        failing_steps[0] = {**steps[0], "params": {"target": {"x": "invalid"}}}
+        failed = self.engine.run_steps(failing_steps)
+        self.assertEqual("error", failed["status"])
+        self.assertEqual(["1", "4"], [item["step_id"] for item in failed["results"]])
+        self.assertEqual("FAILED", failed["results"][-1]["result"]["workflow_status"])
 
 
 if __name__ == "__main__":

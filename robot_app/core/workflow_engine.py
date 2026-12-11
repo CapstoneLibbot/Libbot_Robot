@@ -123,8 +123,9 @@ class WorkflowEngine:
         succeeded = self._result_succeeded(step_type, result, configuration)
         finished_at = datetime.now(timezone.utc).isoformat()
         error = None if succeeded else str(result.get("message") or result.get("error") or "Step failed.") if isinstance(result, dict) else "Step failed."
+        step_id = self._step_identifier(step_def) or step.name
         return {
-            "step_id": str(step_def.get("id", step.name)),
+            "step_id": step_id,
             "type": step_type,
             "status": "SUCCEEDED" if succeeded else "FAILED",
             "data": result,
@@ -138,6 +139,22 @@ class WorkflowEngine:
             "step_type": step_type,
             "result": result,
         }
+
+    @staticmethod
+    def _step_identifier(step: Dict[str, Any], fallback_index: Optional[int] = None) -> str:
+        for key in ("id", "sequence", "name"):
+            value = step.get(key)
+            if value is not None and str(value).strip() != "":
+                return str(value).strip()
+        return str(fallback_index) if fallback_index is not None else ""
+
+    @staticmethod
+    def _step_name(step: Dict[str, Any], fallback_id: str = "") -> str:
+        for key in ("name", "type"):
+            value = step.get(key)
+            if value is not None and str(value).strip() != "":
+                return str(value).strip()
+        return fallback_id
 
     @staticmethod
     def _result_succeeded(step_type: str, result: Any, configuration: Optional[Dict[str, Any]] = None) -> bool:
@@ -227,7 +244,7 @@ class WorkflowEngine:
         failed_step = None
         failure_message = None
         indexed = {
-            str(step.get("id", step.get("name", index))): (index, step)
+            self._step_identifier(step, index): (index, step)
             for index, step in enumerate(step_defs)
         }
         index = 0
@@ -255,8 +272,9 @@ class WorkflowEngine:
             try:
                 step_result = self.execute_step(step_def)
             except Exception as exc:
+                err_step_id = self._step_identifier(step_def, index) or f"step-{index + 1}"
                 step_result = {
-                    "step_id": str(step_def.get("id", step_def.get("name", f"step-{index + 1}"))),
+                    "step_id": err_step_id,
                     "type": str(step_def.get("type", "")).upper(),
                     "status": "FAILED",
                     "data": {"status": "error", "message": str(exc)},
@@ -265,7 +283,7 @@ class WorkflowEngine:
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "finished_at": datetime.now(timezone.utc).isoformat(),
                     "engine_status": "ok",
-                    "step": step_def.get("name", step_def.get("id", f"step-{index + 1}")),
+                    "step": self._step_name(step_def, err_step_id),
                     "step_type": str(step_def.get("type", "")).upper(),
                     "result": {"status": "error", "message": str(exc)},
                 }
@@ -640,10 +658,11 @@ class WorkflowEngine:
             if execution is None:
                 return
             step_run_id = str(uuid.uuid4())
+            step_id = self._step_identifier(step_def)
             execution.update({
-                "current_step": str(step_def.get("id", step_def.get("name", ""))),
+                "current_step": step_id,
                 "current_step_run_id": step_run_id,
-                "current_step_name": str(step_def.get("name", step_def.get("id", ""))),
+                "current_step_name": self._step_name(step_def, step_id),
                 "current_step_type": step_type,
                 "expected_event_type": (
                     str(step_def.get("event_type")).upper() if waits_for_event else None
@@ -775,7 +794,13 @@ class WorkflowEngine:
             if "params" in definition:
                 if not isinstance(definition.get("params"), dict):
                     return f"Step {index + 1} params must be an object."
-                for field in ("id", "name", "output_mapping", "transitions", "policy"):
+                has_id = isinstance(definition.get("id"), str) and bool(definition["id"].strip())
+                has_sequence = isinstance(definition.get("sequence"), str) and bool(definition["sequence"].strip())
+                if not (has_id or has_sequence):
+                    return f"Step {index + 1} envelope is missing 'id' or 'sequence'."
+                if has_id and not has_sequence and "name" not in definition:
+                    return f"Step {index + 1} envelope is missing 'name'."
+                for field in ("output_mapping", "transitions", "policy"):
                     if field not in definition:
                         return f"Step {index + 1} envelope is missing '{field}'."
                 if not isinstance(definition.get("output_mapping"), dict):
@@ -784,7 +809,7 @@ class WorkflowEngine:
                     return f"Step {index + 1} transitions must be an object."
                 if not isinstance(definition.get("policy"), dict):
                     return f"Step {index + 1} policy must be an object."
-            identifiers.append(str(definition.get("id", definition.get("name", index))))
+            identifiers.append(self._step_identifier(definition, index))
         if len(set(identifiers)) != len(identifiers):
             return "Workflow step ids must be unique."
         known = set(identifiers)
@@ -1253,6 +1278,7 @@ class WorkflowEngine:
             else:
                 enriched.setdefault("device", scanner.get("device", enriched.get("sensor", "camera")))
             enriched.setdefault("timeout_sec", scanner.get("timeout_sec", 5))
+            enriched.setdefault("vision_mode", scanner.get("vision_mode", "local"))
             if enriched.get("_inventory_shelf_scan"):
                 enriched["_inventory_visual_detector"] = {
                     "device": scanner.get("device"),

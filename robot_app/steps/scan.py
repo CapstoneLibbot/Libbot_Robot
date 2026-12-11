@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, Optional
+from urllib import request as urllib_request
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from core.context import RobotContext
@@ -315,6 +317,7 @@ class ScanStep(BaseStep):
 
     def _sweep_and_scan_shelf(self, context: RobotContext) -> Dict[str, Any]:
         started_at = time.monotonic()
+        self._active_context = context
         new_contract = bool(context.metadata.get("inventory_local_scope")) or isinstance(context.get("selected_shelf"), dict)
         execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").lower()
         shelf = context.get("selected_shelf") if new_contract else context.get("current_shelf")
@@ -667,6 +670,9 @@ class ScanStep(BaseStep):
         timeout_sec: Optional[float] = None,
         with_overlay: bool = True,
     ) -> Dict[str, Any]:
+        vision_mode = str(os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or "local").strip().lower()
+        if vision_mode == "remote":
+            return self._inspect_remote_frame(timeout_sec=timeout_sec, with_overlay=with_overlay)
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
         parsed = urlparse(device)
         host = parsed.hostname or "127.0.0.1"
@@ -694,6 +700,73 @@ class ScanStep(BaseStep):
             raw = b"".join(chunks).decode("utf-8").strip()
             data = json.loads(raw) if raw else {}
             return data if isinstance(data, dict) else {"status": "error"}
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
+
+    def _inspect_remote_frame(
+        self,
+        timeout_sec: Optional[float] = None,
+        with_overlay: bool = False,
+    ) -> Dict[str, Any]:
+        context = getattr(self, "_active_context", None)
+        base_url = str(
+            os.getenv("LIBOT_BACKEND_URL")
+            or self.config.get("backend_base_url")
+            or (context.get("backend_base_url") if context is not None else "")
+            or ""
+        ).strip().rstrip("/")
+        if not base_url:
+            return {"status": "error", "message": "backend_base_url is required for remote inventory vision."}
+
+        device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
+        parsed = urlparse(device)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9011
+        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
+        try:
+            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
+                conn.sendall(json.dumps({"command": "capture"}).encode("utf-8") + b"\n")
+                chunks: list[bytes] = []
+                while True:
+                    remaining = deadline - time.monotonic() if deadline is not None else 8.0
+                    if remaining <= 0:
+                        return {"status": "error", "message": "Camera capture timed out."}
+                    conn.settimeout(min(8.0, remaining))
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+            raw = b"".join(chunks).decode("utf-8").strip()
+            capture = json.loads(raw) if raw else {}
+            image_base64 = capture.get("image_base64") if isinstance(capture, dict) else None
+            if not image_base64:
+                return {"status": "error", "message": str(capture.get("message") if isinstance(capture, dict) else "Camera capture failed.")}
+
+            remaining = deadline - time.monotonic() if deadline is not None else 12.0
+            if remaining <= 0:
+                return {"status": "error", "message": "Remote vision inspection timed out."}
+            body = json.dumps({"image_base64": image_base64, "with_overlay": with_overlay}).encode("utf-8")
+            req = urllib_request.Request(
+                f"{base_url}/api/workflow-data/inventory/inspect-frame",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            mqtt_transport = self.config.get("_mqtt_transport")
+            if mqtt_transport is not None and hasattr(mqtt_transport, "media_access_token"):
+                req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
+            with urllib_request.urlopen(req, timeout=min(15.0, remaining)) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            if isinstance(result, dict):
+                if "sequence" not in result and isinstance(capture, dict) and "sequence" in capture:
+                    result["sequence"] = capture["sequence"]
+                return result
+            return {"status": "error", "message": "Remote vision returned an invalid response."}
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            return {"status": "error", "message": f"Remote vision HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
