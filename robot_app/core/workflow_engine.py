@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -93,8 +94,8 @@ class WorkflowEngine:
     def execute_step(self, step_def: Dict[str, Any]) -> Dict[str, Any]:
         started_at = datetime.now(timezone.utc).isoformat()
         configuration = step_def.get("params") if isinstance(step_def.get("params"), dict) else step_def
-        runtime_id = str(self.context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID") or "real").lower()
-        if (runtime_id != "sim"
+        execution_mode = str(self.context.get("execution_mode") or "real").lower()
+        if (execution_mode != "sim"
                 and str(step_def.get("type", "")).upper() == "SCAN"
                 and str(configuration.get("sensor", "")).lower() == "patrol_observation"
                 and self.runtime_gateway is not None):
@@ -150,7 +151,7 @@ class WorkflowEngine:
         if step_type == "SCAN":
             return result.get("status") == "scanned"
         if step_type == "END":
-            return str(result.get("workflow_status", "")).upper() == "SUCCEEDED"
+            return str(result.get("workflow_status", "")).upper() in {"SUCCEEDED", "FAILED", "CANCELLED"}
         return result.get("status") not in {"error", "failed", "timeout"}
 
     def _apply_output_mapping(self, step_def: Dict[str, Any], step_result: Dict[str, Any]) -> None:
@@ -160,12 +161,13 @@ class WorkflowEngine:
         result = step_result.get("result", {})
         for source_path, context_key in mapping.items():
             value: Any = result
+            found = True
             for part in str(source_path).split("."):
-                if not isinstance(value, dict):
-                    value = None
+                if not isinstance(value, dict) or part not in value:
+                    found = False
                     break
-                value = value.get(part)
-            if context_key and value is not None:
+                value = value[part]
+            if context_key and found:
                 self.context.set(str(context_key), value)
 
     def _step_succeeded(
@@ -186,6 +188,9 @@ class WorkflowEngine:
 
         if step_type == "SCAN":
             return result.get("status") == "scanned"
+
+        if step_type == "END":
+            return self._result_succeeded("END", result)
 
         if step_type == "WAIT":
             if result.get("status") in {"waited", "event"}:
@@ -229,6 +234,12 @@ class WorkflowEngine:
         visited = 0
         endpoint_targets = self.context.get("target_endpoints")
         route_factor = len(endpoint_targets) + 2 if isinstance(endpoint_targets, list) else 4
+        for definition in step_defs:
+            params = definition.get("params", {})
+            payload = params.get("payload", {}) if isinstance(params, dict) else {}
+            shelves = payload.get("shelves") if isinstance(payload, dict) else None
+            if isinstance(shelves, list):
+                route_factor = max(route_factor, len(shelves) + 2)
         maximum_steps = max(len(step_defs) * min(max(route_factor, 4), 502), 1)
         budgeted_shelves = set()
 
@@ -238,6 +249,7 @@ class WorkflowEngine:
                     or self._is_low_battery_preempt_requested(job_id)):
                 break
             step_def = step_defs[index]
+            self.context.update_metadata(step_visit_id=str(uuid.uuid4()))
             if job_id is not None:
                 self._set_current_step(job_id, step_def)
             try:
@@ -352,7 +364,7 @@ class WorkflowEngine:
         scan_params = scan.get("params") if isinstance(scan.get("params"), dict) else scan
         shelf_scan_enabled = (
             bool(move_params.get("_inventory_shelf_scan"))
-            or move_params.get("movement_mode") == "SHELF_SCAN"
+            or move_params.get("movement_mode") == "MOVE_ALONG_SHELF"
             or bool(scan_params.get("_inventory_shelf_scan"))
         )
         if not shelf_scan_enabled:
@@ -374,7 +386,7 @@ class WorkflowEngine:
         repeated_scan.update(id=scan_id, name="SCAN_INVENTORY_POSITION")
         repeated_scan["transitions"]["on_success"] = evaluate_id
         lateral = {"id": move_id, "type": "MOVE", "name": "MOVE_ALONG_INVENTORY_SHELF",
-                   "params": {"movement_mode": "SHELF_SCAN"}, "output_mapping": {},
+                   "params": {"movement_mode": "MOVE_ALONG_SHELF"}, "output_mapping": {},
                    "transitions": {"on_success": scan_id, "on_error": error_id, "on_timeout": error_id}, "policy": {}}
         evaluate = {"id": evaluate_id, "type": "EVALUATE", "name": "CHECK_INVENTORY_SHELF_END",
                     "params": {"left": "${inventory_scan_complete}", "operator": "EQUAL", "right": True},
@@ -423,7 +435,7 @@ class WorkflowEngine:
                 **execution,
                 "status": "cancelled" if cancelled_before_start else "running",
                 "job_id": job_id,
-                "runtime_id": execution.get("runtime_id") or self.context.get("runtime_id"),
+                "execution_mode": execution.get("execution_mode") or self.context.get("execution_mode"),
                 "current_step": None,
                 "current_step_name": None,
                 "current_step_type": None,
@@ -444,7 +456,7 @@ class WorkflowEngine:
             idle_wait_event = self._prepare_for_next_task_wait(job_id, result)
             # Report the terminal job state before the idle grace period so the UI can
             # update immediately while the robot stays available for another task.
-            completion_reported = self._report_completion(job_id, result)
+            completion_reported = self._report_completion_with_retries(job_id, result)
             if idle_wait_event is not None:
                 should_return_to_park = self._wait_for_next_task(job_id, idle_wait_event, result)
         if should_return_to_park:
@@ -460,7 +472,7 @@ class WorkflowEngine:
             }
         if not completion_reported:
             self._publish_execution(job_id, final_status.upper(), result=result)
-            self._report_completion(job_id, result)
+            self._report_completion_with_retries(job_id, result)
         with self.lock:
             queued_charge = self._queued_auto_charge if self.executions.get(job_id, {}).get("low_battery_preempt_requested") else None
             if queued_charge is not None:
@@ -473,10 +485,10 @@ class WorkflowEngine:
             execution = self.executions.get(job_id)
             if execution is None:
                 return None
-            runtime_id = str(execution.get("runtime_id") or self.context.get("runtime_id") or "real").lower()
+            execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "real").lower()
             workflow_type = str(execution.get("workflow_type") or "").upper()
             if (
-                runtime_id != "real"
+                execution_mode != "real"
                 or execution.get("is_auto_charge")
                 or workflow_type == "ROBOT_RETURN_AND_CHARGING"
             ):
@@ -523,9 +535,9 @@ class WorkflowEngine:
             return
         with self.lock:
             execution = dict(self.executions.get(job_id, {}))
-        runtime_id = str(execution.get("runtime_id") or self.context.get("runtime_id") or "real").lower()
+        execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "real").lower()
         workflow_type = str(execution.get("workflow_type") or "").upper()
-        if runtime_id != "real" or execution.get("is_auto_charge") or workflow_type == "ROBOT_RETURN_AND_CHARGING":
+        if execution_mode != "real" or execution.get("is_auto_charge") or workflow_type == "ROBOT_RETURN_AND_CHARGING":
             return
 
         def record_skip(message: str) -> None:
@@ -660,7 +672,7 @@ class WorkflowEngine:
         if error is None:
             error = execution.get("last_error")
         body = {
-            "runtimeId": execution.get("runtime_id") or self.context.get("runtime_id"),
+            "execution_mode": self.context.get("execution_mode") or execution.get("execution_mode"),
             "status": status,
             "stepId": execution.get("current_step"),
             "stepRunId": execution.get("current_step_run_id"),
@@ -689,6 +701,17 @@ class WorkflowEngine:
                 pass
         except OSError as exc:
             self.context.update_metadata(execution_callback_error=str(exc))
+
+    def _report_completion_with_retries(self, job_id: Any, result: Dict[str, Any]) -> bool:
+        # Attempt to report completion up to 3 times, with increasing delays between attempts.
+        for attempt in range(3):
+            if self._report_completion(job_id, result):
+                return True
+            if not (os.getenv("LIBOT_BACKEND_URL") or self.context.get("backend_base_url")) or not job_id:
+                return False
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        return False
 
     def _report_completion(self, job_id: Any, result: Dict[str, Any]) -> bool:
         base_url = str(
@@ -792,8 +815,8 @@ class WorkflowEngine:
         allow_active_workflow: bool = False,
         require_robot_ui: bool = True,
     ) -> Dict[str, Any]:
-        runtime_id = str(os.getenv("LIBOT_RUNTIME_ID") or self.settings.get("runtime", {}).get("id", "real")).lower()
-        checks: Dict[str, Any] = {"runtime_id": runtime_id}
+        execution_mode = str(os.getenv("LIBOT_EXECUTION_MODE") or self.settings.get("runtime", {}).get("id", "real")).lower()
+        checks: Dict[str, Any] = {"execution_mode": execution_mode}
         with self.lock:
             active_workflow = any(item.get("status") in {"accepted", "running"} for item in self.executions.values())
             if not allow_active_workflow and active_workflow:
@@ -811,7 +834,7 @@ class WorkflowEngine:
             return self._error(f"Nav2 preflight failed: {exc}", "PREFLIGHT_FAILED", checks=checks)
         checks["navigation"] = "ready"
 
-        if require_hardware and runtime_id == "real":
+        if require_hardware and execution_mode == "real":
             hardware = self.settings.get("hardware", {})
             scanner = hardware.get("scanner", {})
             scanner_device = str(scanner.get("device", "")).lower()
@@ -874,8 +897,8 @@ class WorkflowEngine:
         workflow_type = str(
             request.get("workflow_type") or initial_context.get("workflow_type") or ""
         ).upper()
-        runtime_id = str(request.get("runtime_id", "")).lower()
-        if allow_safe_queue and runtime_id != "real":
+        execution_mode = str(request.get("execution_mode", "")).lower()
+        if allow_safe_queue and execution_mode != "real":
             return self._error("Automatic charging is available only for the real runtime.")
 
         queued = False
@@ -900,7 +923,7 @@ class WorkflowEngine:
                 self.executions[job_id] = {
                     "status": "queued",
                     "job_id": job_id,
-                    "runtime_id": runtime_id,
+                    "execution_mode": execution_mode,
                     "is_auto_charge": True,
                 }
                 queued = True
@@ -916,7 +939,7 @@ class WorkflowEngine:
                 self.executions[job_id] = {
                     "status": "accepted",
                     "job_id": job_id,
-                    "runtime_id": request.get("runtime_id", self.context.get("runtime_id")),
+                    "execution_mode": request.get("execution_mode", self.context.get("execution_mode")),
                     "workflow_type": workflow_type,
                     "assigned_book_id": initial_context.get("book_id"),
                     "current_step": None,
@@ -1105,10 +1128,10 @@ class WorkflowEngine:
                 )
 
             selected = self._event_value(data, execution.get("result_variable"))
-            runtime_id = str(execution.get("runtime_id") or self.context.get("runtime_id") or "").lower()
+            execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "").lower()
             if event_type == "BOOK_SELECTED":
                 expected_book_id = self.context.get("book_id")
-                if runtime_id == "sim":
+                if execution_mode == "sim":
                     if expected_book_id and str(selected) != str(expected_book_id):
                         self.context.set("book_item_id", None)
                     self.context.set("book_id", selected)
@@ -1207,7 +1230,7 @@ class WorkflowEngine:
         hardware = self.settings.get("hardware", {})
 
         if (enriched.get("_inventory_shelf_scan")
-                or enriched.get("movement_mode") == "SHELF_SCAN"
+                or enriched.get("movement_mode") == "MOVE_ALONG_SHELF"
                 or (step_type == "SCAN" and (
                     str(enriched.get("operation", "")).upper() == "SWEEP_AND_SCAN_SHELF"
                     or bool(enriched.get("sweep_shelf"))
@@ -1219,11 +1242,13 @@ class WorkflowEngine:
 
         if step_type == "SCAN":
             scanner = hardware.get("scanner", {})
-            runtime_id = str(self.context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID")
-                             or self.settings.get("runtime", {}).get("id", "real")).lower()
-            if runtime_id == "real" and str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
+            if (self.context.metadata.get("inventory_local_scope") or isinstance(self.context.get("selected_shelf"), dict)) and not enriched.get("_inventory_shelf_scan"):
+                enriched.setdefault("timeout_sec", 120)
+            execution_mode = str(self.context.get("execution_mode") or "real").lower()
+            enriched["_execution_mode"] = execution_mode
+            if execution_mode == "real" and str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
                 enriched["device"] = scanner.get("device", enriched.get("device", enriched.get("sensor", "camera")))
-            elif runtime_id == "sim":
+            elif execution_mode == "sim":
                 enriched["device"] = "simulation"
             else:
                 enriched.setdefault("device", scanner.get("device", enriched.get("sensor", "camera")))
@@ -1262,6 +1287,7 @@ class WorkflowEngine:
             enriched["speaker"] = hardware.get("speaker", {})
 
         if step_type == "PROCESS_DATA":
+            enriched["_execution_mode"] = str(self.context.get("execution_mode") or "real").lower()
             backend = self.settings.get("backend", {})
             if backend.get("base_url"):
                 enriched.setdefault("backend_base_url", backend["base_url"])

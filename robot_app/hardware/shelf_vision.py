@@ -242,6 +242,7 @@ def detect_shelf_tiers(rgb: np.ndarray) -> Dict[str, Any]:
         "shelf_x_min": int(x_min),
         "shelf_x_max": int(x_max),
         "divider_source": divider_source,
+        "coverage_complete": divider_source == "red_bar" and bool(top_candidates) and bool(bottom_candidates),
         "span_width": int(span_w),
     }
 

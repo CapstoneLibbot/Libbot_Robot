@@ -13,11 +13,11 @@ class NavigationController:
 
     def __init__(self, settings: Optional[Dict[str, Any]] = None):
         self.settings = settings or {}
-        self.runtime_id = os.getenv(
-            "LIBOT_RUNTIME_ID",
-            str(self.settings.get("runtime_id", "real")),
+        self.execution_mode = os.getenv(
+            "LIBOT_EXECUTION_MODE",
+            str(self.settings.get("execution_mode", "real")),
         ).strip().lower()
-        self.use_sim_time = self.runtime_id == "sim"
+        self.use_sim_time = self.execution_mode == "sim"
         self.action_name = self.settings.get(
             "action_name",
             "/navigate_to_pose",

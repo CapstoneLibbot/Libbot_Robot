@@ -22,10 +22,10 @@ class RobotMqttTransport:
 
     ROOT = "libot/v1"
 
-    def __init__(self, settings: Dict[str, Any], runtime_id: str):
+    def __init__(self, settings: Dict[str, Any], execution_mode: str):
         mqtt_settings = settings.get("mqtt", {}) if isinstance(settings.get("mqtt"), dict) else {}
-        self.runtime_id = runtime_id.strip().lower()
-        if self.runtime_id not in {"real", "sim"}:
+        self.execution_mode = execution_mode.strip().lower()
+        if self.execution_mode not in {"real", "sim"}:
             raise ValueError("MQTT runtime id must be 'real' or 'sim'.")
         self.host = os.getenv("LIBOT_MQTT_HOST", str(mqtt_settings.get("host", "127.0.0.1")))
         self.port = int(os.getenv("LIBOT_MQTT_PORT", mqtt_settings.get("port", 8883)))
@@ -36,7 +36,7 @@ class RobotMqttTransport:
         self.keepalive = int(mqtt_settings.get("keepalive_seconds", 30))
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.runtime_id}"),
+            client_id=os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.execution_mode}"),
             protocol=mqtt.MQTTv311,
             clean_session=True,
         )
@@ -78,7 +78,7 @@ class RobotMqttTransport:
         self._started = False
         try:
             if self._client.is_connected():
-                self.publish_json(self._topic("robot/status"), {"status": "offline", "runtimeId": self.runtime_id}, qos=1, retain=True)
+                self.publish_json(self._topic("robot/status"), {"status": "offline", "execution_mode": self.execution_mode}, qos=1, retain=True)
                 self._client.disconnect()
         finally:
             self._client.loop_stop()
@@ -223,7 +223,7 @@ class RobotMqttTransport:
         client.subscribe(self._topic("backend/command"), qos=1)
         client.subscribe(self._topic("backend/rpc-reply"), qos=1)
         self._ready.set()
-        self.publish_json(self._topic("robot/status"), {"status": "online", "runtimeId": self.runtime_id}, qos=1, retain=True)
+        self.publish_json(self._topic("robot/status"), {"status": "online", "execution_mode": self.execution_mode}, qos=1, retain=True)
 
     def _on_disconnect(self, client: mqtt.Client, userdata: Any, disconnect_flags: Any, reason_code: Any, properties: Any) -> None:
         self._ready.clear()
@@ -231,7 +231,7 @@ class RobotMqttTransport:
     def _on_message(self, client: mqtt.Client, userdata: Any, message: mqtt.MQTTMessage) -> None:
         try:
             envelope = json.loads(message.payload.decode("utf-8"))
-            if envelope.get("runtimeId") != self.runtime_id:
+            if envelope.get("execution_mode") != self.execution_mode:
                 return
             if message.topic == self._topic("backend/rpc-reply"):
                 correlation_id = str(envelope.get("correlationId") or "")
@@ -271,7 +271,7 @@ class RobotMqttTransport:
             reply = {
                 "messageId": uuid.uuid4().hex,
                 "correlationId": correlation_id,
-                "runtimeId": self.runtime_id,
+                "execution_mode": self.execution_mode,
                 "operation": envelope.get("operation", "command"),
                 "sentAtUtc": datetime.now(timezone.utc).isoformat(),
                 "success": succeeded,
@@ -287,7 +287,7 @@ class RobotMqttTransport:
             self._publish_command_reply({
                 "messageId": uuid.uuid4().hex,
                 "correlationId": correlation_id,
-                "runtimeId": self.runtime_id,
+                "execution_mode": self.execution_mode,
                 "operation": envelope.get("operation", "command"),
                 "sentAtUtc": datetime.now(timezone.utc).isoformat(),
                 "success": False,
@@ -306,7 +306,7 @@ class RobotMqttTransport:
     def _envelope(self, operation: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "messageId": uuid.uuid4().hex,
-            "runtimeId": self.runtime_id,
+            "execution_mode": self.execution_mode,
             "operation": operation,
             "sentAtUtc": datetime.now(timezone.utc).isoformat(),
             "payload": payload,
@@ -314,13 +314,13 @@ class RobotMqttTransport:
 
     def _status_payload(self, status: str) -> str:
         return json.dumps(
-            {"status": status, "runtimeId": self.runtime_id},
+            {"status": status, "execution_mode": self.execution_mode},
             separators=(",", ":"),
             ensure_ascii=False,
         )
 
     def _topic(self, suffix: str) -> str:
-        return f"{self.ROOT}/{self.runtime_id}/{suffix}"
+        return f"{self.ROOT}/{self.execution_mode}/{suffix}"
 
     @staticmethod
     def _bool_env(name: str, default: Any) -> bool:

@@ -14,13 +14,13 @@ class PatrolEvidenceUploader:
         self,
         backend_base_url: str,
         job_id: str,
-        runtime_id: str,
+        execution_mode: str,
         timeout_sec: float = 12.0,
         media_token_provider: Optional[Callable[[], str]] = None,
     ):
         self.backend_base_url = backend_base_url.rstrip("/")
         self.job_id = job_id
-        self.runtime_id = runtime_id
+        self.execution_mode = execution_mode
         self.timeout_sec = max(float(timeout_sec), 1.0)
         self.media_token_provider = media_token_provider
 
@@ -50,7 +50,7 @@ class PatrolEvidenceUploader:
         upload_status = "UPLOADED" if image is not None else "FAILED"
         metadata = {
             "jobId": self.job_id,
-            "runtimeId": self.runtime_id,
+            "execution_mode": self.execution_mode,
             "pathId": path_id,
             "evidenceId": evidence_id,
             "evidenceType": evidence_type,

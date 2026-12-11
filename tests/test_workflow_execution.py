@@ -7,7 +7,7 @@ from core.workflow_engine import WorkflowEngine
 
 def test_idle_wait_exposes_failed_result_without_claiming_success():
     engine = WorkflowEngine({"runtime": {"id": "real"}})
-    engine.executions["job-1"] = {"status": "running", "runtime_id": "real"}
+    engine.executions["job-1"] = {"status": "running", "execution_mode": "real"}
     result = {"status": "error", "error": "step failed"}
 
     assert engine._prepare_for_next_task_wait("job-1", result) is not None
@@ -32,7 +32,7 @@ def test_job_id_protocol_accepts_sequence_steps_and_reports_job(monkeypatch):
     reported = []
     engine._report_completion = lambda job_id, result: reported.append((job_id, result)) or True
     response = engine.handle_request({
-        "command": "start_workflow", "job_id": "job-new", "initial_context": {"runtime_id": "sim"},
+        "command": "start_workflow", "job_id": "job-new", "initial_context": {"execution_mode": "sim"},
         "steps": [
             {"sequence": "1", "type": "WAIT", "params": {"wait_for": "DURATION", "seconds": 0},
              "output_mapping": {}, "transitions": {"on_success": "2", "on_error": "4"}, "policy": {}},
@@ -81,7 +81,7 @@ def test_job_id_protocol_routes_step_failure_to_four(monkeypatch):
         return {"sequence": sequence, "type": step_type, "params": {}, "output_mapping": {},
                 "transitions": transitions, "policy": {}}
     response = engine.handle_request({"command": "start_workflow", "job_id": "failed-job",
-        "initial_context": {"runtime_id": "sim"}, "steps": [
+        "initial_context": {"execution_mode": "sim"}, "steps": [
             step("1", "MOVE", {"on_success": "2", "on_error": "4"}),
             step("2", "NOTIFY", {"on_success": "3", "on_error": "4"}),
             step("3", "END", {}), step("4", "END", {})]})
@@ -97,7 +97,7 @@ def test_job_id_protocol_callbacks_do_not_send_execution_id(monkeypatch):
     monkeypatch.delenv("LIBOT_BACKEND_URL", raising=False)
     engine = WorkflowEngine({"runtime": {"id": "sim"}})
     engine.context.set("backend_base_url", "http://backend")
-    engine.executions["job-id"] = {"job_id": "job-id", "runtime_id": "sim"}
+    engine.executions["job-id"] = {"job_id": "job-id", "execution_mode": "sim"}
     sent = []
 
     class Response:
@@ -117,7 +117,7 @@ def test_job_id_protocol_callbacks_do_not_send_execution_id(monkeypatch):
 
 def test_sim_scan_uses_fixture_queue_and_never_opens_physical_scanner(monkeypatch):
     context = RobotContext()
-    context.set("runtime_id", "sim")
+    context.set("execution_mode", "sim")
     context.set("scan_queue", ["BOOK-123"])
     monkeypatch.setattr(BarcodeScanner, "scan", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("physical camera used in sim")))
 
@@ -129,7 +129,7 @@ def test_sim_scan_uses_fixture_queue_and_never_opens_physical_scanner(monkeypatc
 
 def test_real_scan_does_not_consume_simulated_fixture(monkeypatch):
     context = RobotContext()
-    context.set("runtime_id", "real")
+    context.set("execution_mode", "real")
     context.set("scan_queue", ["BOOK-123"])
     monkeypatch.setattr(BarcodeScanner, "scan", lambda *_args, **_kwargs: {"status": "timeout", "value": None})
 
@@ -204,11 +204,13 @@ def test_sim_search_uses_the_separate_fixture_endpoint(monkeypatch):
     step = ProcessDataStep({
         "type": "PROCESS_DATA",
         "action": "SEARCH_BOOK",
-        "payload": {"query": "technology", "runtime_id": "sim"},
+        "payload": {"query": "technology"},
         "backend_base_url": "http://backend.local",
     })
 
-    result = step.execute(RobotContext())
+    context = RobotContext()
+    context.set("execution_mode", "sim")
+    result = step.execute(context)
 
     assert result["status"] == "processed"
     assert "/api/workflow-data/simulation/books/search?" in requested_urls[0]
@@ -241,8 +243,8 @@ def test_execution_publishes_waiting_step_type_and_completes(monkeypatch):
     response = engine.handle_request({
         "command": "start_workflow",
         "job_id": "test-execution",
-        "runtime_id": "sim",
-        "initial_context": {"runtime_id": "sim"},
+        "execution_mode": "sim",
+        "initial_context": {"execution_mode": "sim"},
         "steps": [
             {
                 "id": "human-check",
@@ -292,8 +294,8 @@ def test_cancel_interrupts_wait_and_reports_cancelled(monkeypatch):
     response = engine.handle_request({
         "command": "start_workflow",
         "job_id": "cancel-execution",
-        "runtime_id": "sim",
-        "initial_context": {"runtime_id": "sim"},
+        "execution_mode": "sim",
+        "initial_context": {"execution_mode": "sim"},
         "steps": [{
             "id": "wait",
             "type": "WAIT",

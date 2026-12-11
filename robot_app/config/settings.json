@@ -23,7 +23,7 @@
       "driver": "ros"
     },
     "inventory_scan": {
-      "require_lidar_shelf_alignment": false,
+      "require_lidar_shelf_alignment": true,
       "sweep_speed_mps": 0.14,
       "sweep_max_cross_track_m": 0.45,
       "speed_mps": 0.5,

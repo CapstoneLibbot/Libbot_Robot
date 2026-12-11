@@ -29,24 +29,19 @@ class ProcessDataStep(BaseStep):
 
     def execute(self, context: RobotContext) -> Any:
         payload = self.resolve(context, self.payload)
-        runtime_id = str(
-            payload.get("runtime_id")
-            or context.get("runtime_id")
-            or os.getenv("LIBOT_RUNTIME_ID")
-            or "real"
-        ).strip().lower()
+        execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").strip().lower()
         base_url = self._resolve_backend_base_url(context)
         action_metadata: Dict[str, Any] = {}
         try:
             if self.operation == "SEARCH_BOOK":
                 self._require_base_url(base_url)
                 query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
-                search_route = "/api/workflow-data/simulation/books/search" if runtime_id == "sim" else "/api/book-guidance/search"
+                search_route = "/api/workflow-data/simulation/books/search" if execution_mode == "sim" else "/api/book-guidance/search"
                 data = self._json_request(f"{base_url}{search_route}?{query}")
             elif self.operation == "GET_BOOK_DETAIL":
                 self._require_base_url(base_url)
                 book_id = parse.quote(str(payload.get("book_id", "")), safe="")
-                detail_route = "/api/workflow-data/simulation/books" if runtime_id == "sim" else "/api/book-guidance/books"
+                detail_route = "/api/workflow-data/simulation/books" if execution_mode == "sim" else "/api/book-guidance/books"
                 data = self._json_request(f"{base_url}{detail_route}/{book_id}")
                 copies = data.get("bookItems", []) if isinstance(data, dict) else []
                 selected_item_id = context.get("book_item_id") or payload.get("book_item_id")
@@ -76,7 +71,7 @@ class ProcessDataStep(BaseStep):
                 data["location"] = location
                 data["selectedBookItem"] = selected_item
             elif self.operation == "SAVE_RATING":
-                if runtime_id == "sim":
+                if execution_mode == "sim":
                     data = {"status": "simulated", "rating": int(payload.get("rating"))}
                 else:
                     self._require_base_url(base_url)
@@ -88,15 +83,15 @@ class ProcessDataStep(BaseStep):
             elif self.operation == "SEARCH_FACILITY":
                 self._require_base_url(base_url)
                 query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
-                search_route = "/api/workflow-data/simulation/facilities/search" if runtime_id == "sim" else "/api/facility-guidance/search"
+                search_route = "/api/workflow-data/simulation/facilities/search" if execution_mode == "sim" else "/api/facility-guidance/search"
                 data = self._json_request(f"{base_url}{search_route}?{query}")
             elif self.operation == "GET_FACILITY_DETAIL":
                 self._require_base_url(base_url)
                 facility_id = parse.quote(str(payload.get("facility_id", "")), safe="")
-                detail_route = "/api/workflow-data/simulation/facilities" if runtime_id == "sim" else "/api/facility-guidance/facilities"
+                detail_route = "/api/workflow-data/simulation/facilities" if execution_mode == "sim" else "/api/facility-guidance/facilities"
                 data = self._json_request(f"{base_url}{detail_route}/{facility_id}")
             elif self.operation == "SAVE_FACILITY_RATING":
-                if runtime_id == "sim":
+                if execution_mode == "sim":
                     data = {"status": "simulated", "rating": int(payload.get("rating"))}
                 else:
                     self._require_base_url(base_url)
@@ -112,7 +107,7 @@ class ProcessDataStep(BaseStep):
                     method="POST",
                     body={
                         "jobId": payload.get("job_id") or context.get("job_id"),
-                        "runtimeId": payload.get("runtime_id") or runtime_id,
+                        "execution_mode": execution_mode,
                         "barcode": payload.get("barcode"),
                         "shelfCode": payload.get("shelf_code"),
                     },
@@ -124,7 +119,7 @@ class ProcessDataStep(BaseStep):
                     method="POST",
                     body={
                         "jobId": payload.get("job_id") or context.get("job_id"),
-                        "runtimeId": payload.get("runtime_id") or runtime_id,
+                        "execution_mode": execution_mode,
                         "shelfCode": payload.get("shelf_code"),
                         "scopeType": payload.get("scope_type", "SHELF"),
                         "reportType": payload.get("report_type", "INVENTORY"),
@@ -132,24 +127,41 @@ class ProcessDataStep(BaseStep):
                 )
             elif self.operation == "ADVANCE_INVENTORY_SCOPE":
                 shelves = payload.get("shelves") if isinstance(payload, dict) else None
-                shelves = shelves if isinstance(shelves, list) else (context.get("inventory_shelves") or [])
-                raw_idx = payload.get("current_shelf_index") if isinstance(payload, dict) else None
-                idx = -1 if raw_idx is None else int(raw_idx)
-                next_idx = idx + 1
-                has_next = 0 <= next_idx < len(shelves)
-                current_shelf = shelves[next_idx] if has_next else None
-                data = {
-                    "current_shelf": current_shelf,
-                    "current_shelf_index": next_idx,
-                    "has_next": has_next,
-                    "remaining_count": max(0, len(shelves) - next_idx),
-                }
+                mapping = self.config.get("output_mapping") or {}
+                legacy_mapping = isinstance(mapping, dict) and "data.current_shelf" in mapping
+                if isinstance(payload, dict) and "current_shelf_index" not in payload and not legacy_mapping:
+                    if not isinstance(shelves, list):
+                        raise ValueError("Inventory shelves must be a list.")
+                    with context.lock:
+                        context.metadata["inventory_local_scope"] = True
+                        visit_id = context.metadata.get("step_visit_id")
+                        if visit_id is not None and context.metadata.get("selected_shelf_visit_id") == visit_id:
+                            idx = int(context.metadata["selected_shelf_index"])
+                        else:
+                            idx = int(context.metadata.get("selected_shelf_index", -1)) + 1
+                            context.metadata["selected_shelf_index"] = idx
+                            context.metadata["selected_shelf_visit_id"] = visit_id
+                    data = {"selected_shelf": shelves[idx] if idx < len(shelves) else None,
+                            "has_next": idx < len(shelves)}
+                else:
+                    shelves = shelves if isinstance(shelves, list) else (context.get("inventory_shelves") or [])
+                    raw_idx = payload.get("current_shelf_index") if isinstance(payload, dict) else None
+                    idx = -1 if raw_idx is None else int(raw_idx)
+                    next_idx = idx + 1
+                    has_next = 0 <= next_idx < len(shelves)
+                    current_shelf = shelves[next_idx] if has_next else None
+                    data = {
+                        "current_shelf": current_shelf,
+                        "current_shelf_index": next_idx,
+                        "has_next": has_next,
+                        "remaining_count": max(0, len(shelves) - next_idx),
+                    }
             elif self.operation in INVENTORY_ACTIONS:
                 inventory_result = InventoryActionClient(self._json_request, self._idempotency_key).execute(
                     self.operation,
                     payload if isinstance(payload, dict) else {},
                     context,
-                    runtime_id,
+                    execution_mode,
                     base_url,
                 )
                 context.set("processed_data", inventory_result)
@@ -161,12 +173,12 @@ class ProcessDataStep(BaseStep):
                     method="POST",
                     body={
                         "jobId": payload.get("job_id") or context.get("job_id"),
-                        "runtimeId": payload.get("runtime_id") or runtime_id,
+                        "execution_mode": execution_mode,
                         "observation": payload.get("observation"),
                     },
                 )
             elif self.operation == "CAPTURE_PATROL_ENDPOINT":
-                data = self._capture_patrol_endpoint(payload, runtime_id, base_url, context)
+                data = self._capture_patrol_endpoint(payload, execution_mode, base_url, context)
             elif self.operation == "FINALIZE_PATROL":
                 self._require_base_url(base_url)
                 data = self._json_request(
@@ -174,7 +186,7 @@ class ProcessDataStep(BaseStep):
                     method="POST",
                     body={
                         "jobId": payload.get("job_id") or context.get("job_id"),
-                        "runtimeId": payload.get("runtime_id") or runtime_id,
+                        "execution_mode": execution_mode,
                     },
                 )
             elif self.operation in {
@@ -197,7 +209,7 @@ class ProcessDataStep(BaseStep):
                     method="POST",
                     body={
                         "jobId": action_payload.get("job_id") or context.get("job_id"),
-                        "runtimeId": action_payload.get("runtime_id") or runtime_id,
+                        "execution_mode": execution_mode,
                         "action": self.operation,
                         "payload": action_payload,
                         "idempotencyKey": self._idempotency_key(action_payload, context),
@@ -225,7 +237,7 @@ class ProcessDataStep(BaseStep):
     def _capture_patrol_endpoint(
         self,
         payload: Any,
-        runtime_id: str,
+        execution_mode: str,
         base_url: str,
         context: RobotContext,
     ) -> Dict[str, Any]:
@@ -235,7 +247,7 @@ class ProcessDataStep(BaseStep):
         endpoint_id = str(values.get("endpoint_id") or "")
         endpoint_name = str(values.get("endpoint_name") or "")
         evidence_id = str(uuid.uuid4())
-        if runtime_id == "sim":
+        if execution_mode == "sim":
             self._require_base_url(base_url)
             result = self._json_request(
                 f"{base_url}/api/workflow-data/patrol/captures/simulation",
@@ -274,7 +286,7 @@ class ProcessDataStep(BaseStep):
             message = str(move_status or "Robot did not reach the endpoint.")
 
         uploader = PatrolEvidenceUploader(
-            base_url, job_id, runtime_id, timeout_sec=self.timeout_sec,
+            base_url, job_id, execution_mode, timeout_sec=self.timeout_sec,
             media_token_provider=(self.mqtt_transport.media_access_token if self.mqtt_transport is not None else None),
         )
         upload = uploader.upload_and_record(

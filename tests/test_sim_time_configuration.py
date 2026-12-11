@@ -10,15 +10,15 @@ from runtime_gateway import RobotRuntimeGateway
 
 class SimTimeConfigurationTests(unittest.TestCase):
     def test_navigation_controller_uses_sim_time_only_for_sim_runtime(self):
-        for runtime_id, expected in (("sim", True), ("SIM", True), ("real", False)):
-            with self.subTest(runtime_id=runtime_id):
-                with patch.dict(os.environ, {"LIBOT_RUNTIME_ID": runtime_id}):
+        for execution_mode, expected in (("sim", True), ("SIM", True), ("real", False)):
+            with self.subTest(execution_mode=execution_mode):
+                with patch.dict(os.environ, {"LIBOT_EXECUTION_MODE": execution_mode}):
                     self.assertEqual(NavigationController().use_sim_time, expected)
 
     def test_runtime_gateway_uses_sim_time_only_for_sim_runtime(self):
-        for runtime_id, expected in (("sim", True), ("SIM", True), ("real", False)):
-            with self.subTest(runtime_id=runtime_id):
-                with patch.dict(os.environ, {"LIBOT_RUNTIME_ID": runtime_id}):
+        for execution_mode, expected in (("sim", True), ("SIM", True), ("real", False)):
+            with self.subTest(execution_mode=execution_mode):
+                with patch.dict(os.environ, {"LIBOT_EXECUTION_MODE": execution_mode}):
                     self.assertEqual(RobotRuntimeGateway().use_sim_time, expected)
 
     def test_navigation_waits_until_the_simulated_clock_is_nonzero(self):

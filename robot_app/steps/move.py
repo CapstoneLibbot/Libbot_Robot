@@ -37,7 +37,9 @@ class MoveStep(BaseStep):
         self.zone_action_checker = self.config.get("_zone_action_checker")
         self.runtime_gateway = self.config.get("_runtime_gateway")
         self.shelf_motion = None
-        if self.config.get("movement_mode") == "SHELF_SCAN" or self.config.get("require_lidar_shelf_alignment"):
+        scan_settings = self.config.get("_inventory_scan_settings") or {}
+        if (self.config.get("movement_mode") == "MOVE_ALONG_SHELF" or self.config.get("require_lidar_shelf_alignment")
+                or scan_settings.get("require_lidar_shelf_alignment", False)):
             from hardware.shelf_motion import ShelfMotionController
             self.shelf_motion = ShelfMotionController(self.runtime_gateway, self.config.get("_inventory_scan_settings"))
 
@@ -284,14 +286,14 @@ class MoveStep(BaseStep):
 
     def execute(self, context: RobotContext) -> Any:
         started_at = time.monotonic()
-        if self.config.get("movement_mode") == "SHELF_SCAN":
+        if self.config.get("movement_mode") == "MOVE_ALONG_SHELF":
             return self._move_inventory_segment(context)
         current_pose = context.get("current_pose", {"x": 0.0, "y": 0.0, "theta": 0.0})
         validation_error = self._validate_navigation_options()
         if validation_error is not None:
             return self._error_payload(context, validation_error)
 
-        if self.config.get("movement_mode") == "SHELF_SCAN" and self.config.get("_inventory_shelf_scan"):
+        if self.config.get("_inventory_shelf_scan"):
             try:
                 from steps.inventory_navigation import resolve_shelf_endpoints
                 start, end = resolve_shelf_endpoints(context, self.runtime_gateway)
@@ -350,7 +352,7 @@ class MoveStep(BaseStep):
         patrol_deadline = started_at + float(self.timeout_sec or 60.0)
         camera_config = self.config.get("_patrol_camera")
         if (self.scan_while_moving or self.speed_mode == "PATROL") \
-                and str(context.get("runtime_id", "real")).lower() == "real" \
+                and str(context.get("execution_mode", "real")).lower() == "real" \
                 and self.runtime_gateway is not None \
                 and callable(getattr(self.runtime_gateway, "get_patrol_obstacle_state", None)):
             try:
@@ -368,7 +370,7 @@ class MoveStep(BaseStep):
                         or ""
                     ).strip().rstrip("/"),
                     job_id=str(context.get("job_id") or ""),
-                    runtime_id=str(context.get("runtime_id") or "real"),
+                    execution_mode=str(context.get("execution_mode") or "real"),
                     path_id=str(resolved_goal.get("path_id") or ""),
                     waypoint=requested_target,
                     runtime_gateway=self.runtime_gateway,
@@ -451,6 +453,11 @@ class MoveStep(BaseStep):
                 aligned_pose = aligned.get("pose")
                 if not aligned_pose:
                     raise RuntimeError("Robot pose unavailable after shelf alignment.")
+                scan_start = context.get("inventory_scan_start")
+                if isinstance(scan_start, dict):
+                    from hardware.shelf_motion import shift_scan_path
+                    shift_scan_path(context, float(aligned_pose["x"]) - float(scan_start["x"]),
+                                    float(aligned_pose["y"]) - float(scan_start["y"]))
                 context.set("_inventory_alignment_active", True)
                 nav_result["final_pose"] = aligned_pose
                 nav_result["shelf_clearance_m"] = aligned["clearance_m"]

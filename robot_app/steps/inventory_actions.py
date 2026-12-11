@@ -30,7 +30,7 @@ class InventoryActionClient:
         action: str,
         payload: Dict[str, Any],
         context: RobotContext,
-        runtime_id: str,
+        execution_mode: str,
         backend_base_url: str,
     ) -> Dict[str, Any]:
         if not backend_base_url:
@@ -44,7 +44,7 @@ class InventoryActionClient:
             method="POST",
             body={
                 "jobId": job_id,
-                "runtimeId": runtime_id,
+                "execution_mode": execution_mode,
                 "action": action,
                 "payload": payload,
                 "idempotencyKey": self._idempotency_key(payload, context),
