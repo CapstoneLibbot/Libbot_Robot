@@ -34,21 +34,16 @@ class RobotMqttTransport:
         self.use_tls = self._bool_env("LIBOT_MQTT_TLS", mqtt_settings.get("use_tls", True))
         self.ca_cert = os.getenv("LIBOT_MQTT_CA_CERT", str(mqtt_settings.get("ca_cert", "")))
         self.keepalive = int(mqtt_settings.get("keepalive_seconds", 30))
-        self._client = mqtt.Client(
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.runtime_id}"),
-            protocol=mqtt.MQTTv311,
-            clean_session=True,
-        )
-        if self.username:
-            self._client.username_pw_set(self.username, self.password)
-        if self.use_tls:
-            self._client.tls_set(
-                ca_certs=self.ca_cert or None,
-                cert_reqs=ssl.CERT_REQUIRED,
-                tls_version=ssl.PROTOCOL_TLS_CLIENT,
-            )
+        self._client_id = os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.runtime_id}")
+        self._client = self._build_mqtt_client(self._client_id)
+        self._camera_client = self._build_mqtt_client(f"{self._client_id}-cam", max_queued=2)
         self._ready = threading.Event()
+        self._camera_ready = threading.Event()
+        self._camera_wake = threading.Event()
+        self._camera_stop = threading.Event()
+        self._camera_lock = threading.Lock()
+        self._latest_camera_frame: Optional[bytes] = None
+        self._camera_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._completed_commands: Dict[str, Dict[str, Any]] = {}
@@ -61,6 +56,27 @@ class RobotMqttTransport:
         self._client.on_disconnect = self._on_disconnect
         self._client.on_message = self._on_message
         self._client.will_set(self._topic("robot/status"), payload=self._status_payload("offline"), qos=1, retain=True)
+        self._camera_client.on_connect = self._on_camera_connect
+        self._camera_client.on_disconnect = self._on_camera_disconnect
+
+    def _build_mqtt_client(self, client_id: str, max_queued: int = 0) -> mqtt.Client:
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id,
+            protocol=mqtt.MQTTv311,
+            clean_session=True,
+        )
+        if max_queued > 0:
+            client.max_queued_messages_set(max_queued)
+        if self.username:
+            client.username_pw_set(self.username, self.password)
+        if self.use_tls:
+            client.tls_set(
+                ca_certs=self.ca_cert or None,
+                cert_reqs=ssl.CERT_REQUIRED,
+                tls_version=ssl.PROTOCOL_TLS_CLIENT,
+            )
+        return client
 
     def set_command_handler(self, handler: Callable[[Any], Any]) -> None:
         self._command_handler = handler
@@ -69,18 +85,31 @@ class RobotMqttTransport:
         if self._started:
             return
         self._started = True
+        self._camera_stop.clear()
         self._client.connect_async(self.host, self.port, self.keepalive)
         self._client.loop_start()
+        self._camera_client.connect_async(self.host, self.port, self.keepalive)
+        self._camera_client.loop_start()
+        self._camera_thread = threading.Thread(target=self._camera_publish_loop, name="mqtt-camera-pub", daemon=True)
+        self._camera_thread.start()
 
     def stop(self) -> None:
         if not self._started:
             return
         self._started = False
+        self._camera_stop.set()
+        self._camera_wake.set()
+        try:
+            if self._camera_client.is_connected():
+                self._camera_client.disconnect()
+        except Exception:
+            pass
         try:
             if self._client.is_connected():
                 self.publish_json(self._topic("robot/status"), {"status": "offline", "runtimeId": self.runtime_id}, qos=1, retain=True)
                 self._client.disconnect()
         finally:
+            self._camera_client.loop_stop()
             self._client.loop_stop()
 
     def wait_ready(self, timeout: float = 10.0) -> bool:
@@ -93,9 +122,35 @@ class RobotMqttTransport:
         self.publish_json(self._topic("robot/map"), self._envelope("map", occupancy_grid), qos=1)
 
     def publish_camera_frame(self, jpeg_bytes: bytes) -> None:
-        if not self._ready.is_set() or not jpeg_bytes:
+        if not self._camera_ready.is_set() or not jpeg_bytes:
             return
-        self._client.publish(self._topic("robot/camera"), jpeg_bytes, qos=0, retain=False)
+        with self._camera_lock:
+            self._latest_camera_frame = jpeg_bytes
+        self._camera_wake.set()
+
+    def _camera_publish_loop(self) -> None:
+        topic = self._topic("robot/camera")
+        while not self._camera_stop.is_set():
+            self._camera_wake.wait(timeout=0.5)
+            self._camera_wake.clear()
+            if self._camera_stop.is_set() or not self._camera_ready.is_set():
+                continue
+            with self._camera_lock:
+                frame = self._latest_camera_frame
+                self._latest_camera_frame = None
+            if not frame:
+                continue
+            try:
+                self._camera_client.publish(topic, frame, qos=0, retain=False)
+            except Exception:
+                continue
+
+    def _on_camera_connect(self, client: mqtt.Client, userdata: Any, flags: Any, reason_code: Any, properties: Any) -> None:
+        if not reason_code.is_failure:
+            self._camera_ready.set()
+
+    def _on_camera_disconnect(self, client: mqtt.Client, userdata: Any, disconnect_flags: Any, reason_code: Any, properties: Any) -> None:
+        self._camera_ready.clear()
 
     def request_operation(self, operation: str, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
         return self._request(operation, payload, timeout, "robot/rpc-request")

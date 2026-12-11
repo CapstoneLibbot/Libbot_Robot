@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -679,10 +680,15 @@ class WorkflowEngine:
             "error": error,
         }
         if self.mqtt_transport is not None:
-            try:
-                self.mqtt_transport.publish_event("job.execution.state", {"jobId": job_id, **body}, timeout=5.0)
-            except Exception as exc:
-                self.context.update_metadata(execution_callback_error=str(exc))
+            attempts = 2 if str(status).upper() in {"STEP_COMPLETED", "STEP_FAILED", "WAITING", "COMPLETED", "FAILED", "CANCELLED"} else 1
+            for attempt in range(attempts):
+                try:
+                    self.mqtt_transport.publish_event("job.execution.state", {"jobId": job_id, **body}, timeout=5.0)
+                    return
+                except Exception as exc:
+                    self.context.update_metadata(execution_callback_error=str(exc))
+                    if attempt + 1 < attempts:
+                        time.sleep(0.5)
             return
         callback = request.Request(
             f"{base_url}/api/jobs/{job_id}/execution/events/state",
@@ -709,14 +715,17 @@ class WorkflowEngine:
                 or (result.get("return_to_wait_point") or {}).get("message"),
         }
         if self.mqtt_transport is not None:
-            try:
-                self.mqtt_transport.publish_event(
-                    "job.execution.completed", {"jobId": job_id, **body}, timeout=10.0,
-                )
-                return True
-            except Exception as exc:
-                self.context.update_metadata(completion_callback_error=str(exc))
-                return False
+            for delay in (0.0, 1.0, 2.0, 4.0):
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    self.mqtt_transport.publish_event(
+                        "job.execution.completed", {"jobId": job_id, **body}, timeout=10.0,
+                    )
+                    return True
+                except Exception as exc:
+                    self.context.update_metadata(completion_callback_error=str(exc))
+            return False
         callback = request.Request(
             f"{base_url}/api/jobs/{job_id}/execution/completed",
             data=json.dumps(body).encode("utf-8"),
