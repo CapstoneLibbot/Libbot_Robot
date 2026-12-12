@@ -33,8 +33,8 @@ class FakeGateway:
 
 def make_monitor(gateway):
     m = PatrolObstacleMonitor(
-        scanner_device="", backend_base_url="", job_id="j", runtime_id="real",
-        execution_id="e", path_id="p", waypoint={}, runtime_gateway=gateway,
+        scanner_device="", backend_base_url="", job_id="j", execution_mode="real",
+        path_id="p", waypoint={}, runtime_gateway=gateway,
         on_blocked=lambda: True,
     )
     m.BLOCKED_AFTER_SEC = 0.15
@@ -150,7 +150,7 @@ def test_patrol_replans_once_while_sonar_is_blocked(monkeypatch):
     gateway.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
     context = RobotContext()
     context.set("current_pose", {"x": 0.0, "y": 0.0})
-    context.set("runtime_id", "real")
+    context.set("execution_mode", "real")
     step = MoveStep({"target": {"x": 1.0, "y": 0.0}, "speed_mode": "PATROL",
                      "obstacle_policy": "WAIT_RESUME", "_runtime_gateway": gateway})
     cancelled = threading.Event()

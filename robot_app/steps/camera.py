@@ -28,8 +28,8 @@ class OpenCameraStep(BaseStep):
         self.fps = int(self.config.get("fps", 10))
 
     def execute(self, context: RobotContext) -> Dict[str, Any]:
-        runtime_id = str(context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID") or "real").lower()
-        if runtime_id == "sim":
+        execution_mode = str(context.get("execution_mode") or os.getenv("LIBOT_EXECUTION_MODE") or "real").lower()
+        if execution_mode == "sim":
             return {
                 "status": "opened",
                 "type": "OPEN_CAMERA",
@@ -83,8 +83,8 @@ class CaptureImageStep(BaseStep):
 
     def execute(self, context: RobotContext) -> Dict[str, Any]:
         captured_at = datetime.now(timezone.utc).isoformat()
-        runtime_id = str(context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID") or "real").lower()
-        if runtime_id == "sim":
+        execution_mode = str(context.get("execution_mode") or os.getenv("LIBOT_EXECUTION_MODE") or "real").lower()
+        if execution_mode == "sim":
             return {
                 "status": "captured",
                 "type": "CAPTURE_IMAGE",
@@ -132,9 +132,8 @@ class CaptureImageStep(BaseStep):
             or context.get("backend_base_url")
             or os.getenv("LIBOT_BACKEND_URL", "")
         ).strip()
-        job_id = str(context.get("job_id") or context.get("task_id") or "").strip()
-        execution_id = str(context.get("execution_id") or "").strip()
-        if base_url and job_id and execution_id:
+        job_id = str(context.get("job_id") or "").strip()
+        if base_url and job_id:
             try:
                 from hardware.patrol_evidence import PatrolEvidenceUploader
 
@@ -142,8 +141,7 @@ class CaptureImageStep(BaseStep):
                 uploader = PatrolEvidenceUploader(
                     base_url,
                     job_id,
-                    runtime_id,
-                    execution_id,
+                    execution_mode,
                     media_token_provider=(mqtt_transport.media_access_token if mqtt_transport is not None else None),
                 )
                 evidence_id = str(uuid.uuid4())

@@ -21,9 +21,9 @@ class NotifyStep(BaseStep):
 
     def execute(self, context: RobotContext) -> Any:
         message = self.resolve(context, self.message)
-        runtime_id = str(context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID") or "real").lower()
-        delivery = "simulated" if runtime_id == "sim" else "delivered"
-        if str(self.channel).upper() == "SPEAKER_TTS" and runtime_id != "sim":
+        execution_mode = str(context.get("execution_mode") or os.getenv("LIBOT_EXECUTION_MODE") or "real").lower()
+        delivery = "simulated" if execution_mode == "sim" else "delivered"
+        if str(self.channel).upper() == "SPEAKER_TTS" and execution_mode != "sim":
             try:
                 self.speaker.say(str(message))
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

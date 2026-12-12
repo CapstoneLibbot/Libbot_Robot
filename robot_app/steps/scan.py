@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, Optional
+from urllib import request as urllib_request
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 from core.context import RobotContext
@@ -42,6 +44,10 @@ class ScanStep(BaseStep):
         self.scanner = BarcodeScanner(scanner_settings)
     def execute(self, context: RobotContext) -> Any:
         op = str(self.config.get("operation") or self.config.get("action") or self.name or "").upper()
+        if (context.metadata.get("inventory_local_scope") or isinstance(context.get("selected_shelf"), dict)) and not self.config.get("_inventory_shelf_scan"):
+            if "timeout_sec" not in self.config:
+                self.timeout_sec = 120.0
+            return self._sweep_and_scan_shelf(context)
         if op == "SWEEP_AND_SCAN_SHELF" or self.config.get("sweep_shelf"):
             return self._sweep_and_scan_shelf(context)
         if not self.config.get("_inventory_shelf_scan"):
@@ -86,11 +92,11 @@ class ScanStep(BaseStep):
         return result
 
     def _start_inventory_detection(self, context: RobotContext) -> None:
-        runtime_id = str(context.get("runtime_id") or "real").lower()
-        if runtime_id == "sim":
+        execution_mode = str(context.get("execution_mode") or "real").lower()
+        if execution_mode == "sim":
             return
 
-        shelf = context.get("current_shelf")
+        shelf = context.get("selected_shelf") or context.get("current_shelf")
         if not isinstance(shelf, dict):
             return
         shelf_id = str(shelf.get("shelf_id") or "")
@@ -110,8 +116,7 @@ class ScanStep(BaseStep):
             or context.get("backend_base_url")
             or ""
         ).strip().rstrip("/")
-        job_id = str(context.get("job_id") or context.get("task_id") or "")
-        execution_id = str(context.get("execution_id") or job_id)
+        job_id = str(context.get("job_id") or "")
         try:
             threshold = float(detector.get("threshold", 0.70))
         except (TypeError, ValueError):
@@ -121,7 +126,6 @@ class ScanStep(BaseStep):
             scanner_device=str(detector.get("device") or self.config.get("device") or ""),
             backend_base_url=backend_base_url,
             job_id=job_id,
-            execution_id=execution_id,
             shelf_id=shelf_id,
             shelf_code=str(shelf.get("shelf_code") or shelf.get("shelf_name") or shelf_id),
             threshold=threshold,
@@ -134,17 +138,17 @@ class ScanStep(BaseStep):
         started_at = time.monotonic()
         default_queue = "patrol_observation_queue" if self.sensor == "patrol_observation" else "scan_queue"
         queue_key = str(self.config.get("queue_key", default_queue))
-        runtime_id = str(context.get("runtime_id", "") or "").lower()
-        context_value = context.pop_next(queue_key) if runtime_id == "sim" else None
-        if runtime_id != "sim" and self.sensor != "patrol_observation":
+        execution_mode = str(context.get("execution_mode") or "").lower()
+        context_value = context.pop_next(queue_key) if execution_mode == "sim" else None
+        if execution_mode != "sim" and self.sensor != "patrol_observation":
             # Legacy one-step callers that do not name a runtime may inject an
-            # explicit test/manual value; dispatched jobs always set runtime_id.
-            context_value = context.get(self.context_key) if not runtime_id else None
+            # explicit test/manual value; dispatched jobs always set execution_mode.
+            context_value = context.get(self.context_key) if not execution_mode else None
         if context_value is None and self.sensor == "patrol_observation":
             context_value = context.get(self.context_key)
         scan_result = self._from_context(context_value)
-        if scan_result is None and (runtime_id == "sim" or self.sensor == "patrol_observation"):
-            scan_result = {"status": "timeout", "value": None, "source": "simulated" if runtime_id == "sim" else self.sensor}
+        if scan_result is None and (execution_mode == "sim" or self.sensor == "patrol_observation"):
+            scan_result = {"status": "timeout", "value": None, "source": "simulated" if execution_mode == "sim" else self.sensor}
         if scan_result is None:
             scan_result = self.scanner.scan(
                 self.timeout_sec,
@@ -313,7 +317,12 @@ class ScanStep(BaseStep):
 
     def _sweep_and_scan_shelf(self, context: RobotContext) -> Dict[str, Any]:
         started_at = time.monotonic()
-        shelf = context.get("current_shelf")
+        self._active_context = context
+        new_contract = bool(context.metadata.get("inventory_local_scope")) or isinstance(context.get("selected_shelf"), dict)
+        execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").lower()
+        shelf = context.get("selected_shelf") if new_contract else context.get("current_shelf")
+        if new_contract:
+            context.set("scanned_items", None)
         if not isinstance(shelf, dict):
             return {
                 "status": "error",
@@ -322,12 +331,13 @@ class ScanStep(BaseStep):
                 "message": "current_shelf is missing from context.",
             }
 
-        start_ep = shelf.get("start_endpoint") or shelf.get("endpoint") or {}
-        end_ep = shelf.get("end_endpoint") or start_ep
+        start_ep = shelf.get("start_endpoint") or ({} if new_contract else shelf.get("endpoint")) or {}
+        end_ep = shelf.get("end_endpoint") or ({} if new_contract else start_ep)
         try:
             sx, sy = float(start_ep["x"]), float(start_ep["y"])
             stheta = float(start_ep.get("theta", 0.0))
             ex, ey = float(end_ep["x"]), float(end_ep["y"])
+            etheta = float(end_ep.get("theta", stheta))
         except (KeyError, TypeError, ValueError):
             return {
                 "status": "error",
@@ -337,9 +347,19 @@ class ScanStep(BaseStep):
             }
 
         step_width_m = max(0.15, float(self.config.get("step_width_m", 0.35)))
-        settle_sec = max(0.7, float(self.config.get("settle_ms", 700)) / 1000.0)
-        burst_frames = max(1, int(self.config.get("burst_frames", 3)))
+        settle_sec = max(0.0, float(self.config.get("settle_ms", 350)) / 1000.0)
         length = math.hypot(ex - sx, ey - sy)
+        if new_contract:
+            start_id = start_ep.get("endpoint_id")
+            end_id = end_ep.get("endpoint_id")
+            if (not start_id or not end_id or not all(math.isfinite(v) for v in (sx, sy, stheta, ex, ey, etheta))
+                    or (start_id != end_id and length + 1e-9 < 0.05)):
+                return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                        "message": "Shelf endpoints are missing or invalid."}
+            if start_id == end_id:
+                length = 0.0
+            elif length < 0.05:
+                length = 0.05
         segments = 1 if length < 0.05 else max(1, math.ceil(length / step_width_m) + 1)
 
         shelf_motion = self.config.get("_shelf_motion")
@@ -363,17 +383,64 @@ class ScanStep(BaseStep):
         )
         segments_completed = 0
         reached_end = length < 0.05
+        inspection_errors: list[str] = []
+
+        def _inspect_frame(seg_number: int) -> Dict[str, Any]:
+            if new_contract and execution_mode == "sim":
+                fixture = context.pop_next("scan_queue")
+                if fixture is None:
+                    shelf_fixtures = context.get("simulation_shelf_items")
+                    if isinstance(shelf_fixtures, dict) and str(shelf.get("shelf_id")) in shelf_fixtures:
+                        fixture = shelf_fixtures[str(shelf.get("shelf_id"))]
+                if fixture is None:
+                    return {"status": "error", "message": "No simulated camera frame is available."}
+                if isinstance(fixture, dict):
+                    if str(fixture.get("status", "ok")).lower() not in {"ok", "scanned"}:
+                        return {"status": "error", "message": fixture.get("message") or "Simulated camera failed."}
+                    fixture = fixture.get("books", fixture.get("scanned_items", fixture.get("items")))
+                if not isinstance(fixture, list):
+                    return {"status": "error", "message": "Invalid simulated camera frame."}
+                books = [{"qr_code": book, "level_number": 1} if isinstance(book, str) else book for book in fixture]
+                if not all(isinstance(book, dict) for book in books):
+                    return {"status": "error", "message": "Invalid simulated book observation."}
+                return {"status": "ok", "books": books}
+            options = {"save_raw_dir": dataset_dir if save_dataset else None,
+                       "file_prefix": f"{shelf_code}_seg{seg_number}"}
+            if new_contract:
+                remaining = self.timeout_sec - (time.monotonic() - started_at)
+                if remaining <= 0:
+                    return {"status": "error", "message": "Shelf scan timed out."}
+                options["timeout_sec"] = remaining
+                options["with_overlay"] = False
+            return self._inspect_live_frame(**options)
 
         def _process_inspection(inspection: Dict[str, Any], seg_number: int) -> None:
             if inspection.get("status") != "ok":
+                if new_contract:
+                    inspection_errors.append(str(inspection.get("message") or "Camera inspection failed."))
                 return
-            books = inspection.get("books") or []
+            if new_contract and execution_mode != "sim":
+                tiers = inspection.get("tiers")
+                if not isinstance(tiers, dict) or (
+                    tiers.get("coverage_complete") is not True
+                    and tiers.get("divider_source") != "red_bar"
+                ):
+                    inspection_errors.append("Camera could not confirm both shelf levels are visible.")
+                    return
+            if new_contract and time.monotonic() - started_at > self.timeout_sec:
+                inspection_errors.append("Shelf scan timed out.")
+                return
+            books = inspection.get("books")
+            if not isinstance(books, list) or any(not isinstance(book, dict) for book in books):
+                if new_contract:
+                    inspection_errors.append("Camera returned an invalid book observation list.")
+                return
             seg_has_issue = False
             for book in books:
                 lvl = int(book.get("level_number", 1))
                 is_tilted = bool(book.get("is_tilted", False))
                 tilt_deg = float(book.get("tilt_angle_deg", 0.0))
-                qr = book.get("qr_code")
+                qr = str(book.get("qr_code") or "").strip()
                 if qr:
                     key = (str(qr).casefold(), lvl)
                     if key not in seen_qrs:
@@ -383,6 +450,8 @@ class ScanStep(BaseStep):
                             "is_tilted": is_tilted,
                             "tilt_angle_deg": tilt_deg,
                         }
+                    elif is_tilted:
+                        seen_qrs[key]["is_tilted"] = True
                     if is_tilted:
                         seg_has_issue = True
                         tilted_books.append({
@@ -401,7 +470,7 @@ class ScanStep(BaseStep):
                         "segment": seg_number,
                     })
 
-            if seg_has_issue and inspection.get("image_base64"):
+            if not new_contract and seg_has_issue and inspection.get("image_base64"):
                 self._upload_inventory_evidence(
                     context=context,
                     shelf=shelf,
@@ -410,23 +479,12 @@ class ScanStep(BaseStep):
                     missing_qr_books=missing_qr_books,
                 )
 
-        def _inspect_burst(seg_number: int) -> None:
-            for attempt in range(burst_frames):
-                if context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
-                    return
-                prev_qrs = len(seen_qrs)
-                insp = self._inspect_live_frame(
-                    save_raw_dir=dataset_dir if save_dataset and attempt == 0 else None,
-                    file_prefix=f"{shelf_code}_seg{seg_number}",
-                )
-                _process_inspection(insp, seg_number)
-                # Stop early once we already have QR hits and an additional frame finds nothing new
-                if attempt >= 1 and len(seen_qrs) > 0 and len(seen_qrs) == prev_qrs:
-                    break
-                if attempt + 1 < burst_frames:
-                    time.sleep(0.15)
-
-        use_continuous_sweep = False
+        use_continuous_sweep = (
+            bool(self.config.get("continuous", True))
+            and length >= 0.05
+            and shelf_motion is not None
+            and hasattr(shelf_motion, "sweep_along_shelf")
+        )
 
         if use_continuous_sweep:
             # Capture initial frame at start_endpoint before moving
@@ -434,12 +492,12 @@ class ScanStep(BaseStep):
             if settle_sec > 0:
                 time.sleep(settle_sec)
             _process_inspection(
-                self._inspect_live_frame(
-                    save_raw_dir=dataset_dir if save_dataset else None,
-                    file_prefix=f"{shelf_code}_seg1",
-                ),
+                _inspect_frame(1),
                 1,
             )
+            if new_contract and inspection_errors:
+                return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                        "message": inspection_errors[0], "reached_end": False}
             segments_completed = 1
 
             state_lock = threading.Lock()
@@ -448,18 +506,20 @@ class ScanStep(BaseStep):
 
             def _capture_async(seg_number: int) -> None:
                 try:
-                    insp = self._inspect_live_frame(
-                        save_raw_dir=dataset_dir if save_dataset else None,
-                        file_prefix=f"{shelf_code}_seg{seg_number}",
-                    )
+                    insp = _inspect_frame(seg_number)
                     with state_lock:
                         _process_inspection(insp, seg_number)
+                except Exception as exc:
+                    with state_lock:
+                        inspection_errors.append(str(exc))
                 finally:
                     with state_lock:
                         inspect_state["busy"] = False
 
             def _on_progress(traveled_m: float, _fraction: float) -> None:
                 with state_lock:
+                    if new_contract and inspection_errors:
+                        raise RuntimeError(f"Camera inspection failed: {inspection_errors[0]}")
                     if inspect_state["busy"] or traveled_m < inspect_state["next_dist"]:
                         return
                     if inspect_state["seg_num"] >= segments - 1:
@@ -474,7 +534,8 @@ class ScanStep(BaseStep):
                 t.start()
 
             try:
-                sweep_timeout = max(30.0, self.timeout_sec - max(0.0, time.monotonic() - started_at) - 5.0)
+                sweep_timeout = max(0.1 if new_contract else 30.0,
+                                    self.timeout_sec - max(0.0, time.monotonic() - started_at) - 5.0)
                 shelf_motion.sweep_along_shelf(
                     start={"x": sx, "y": sy, "theta": stheta},
                     end={"x": ex, "y": ey, "theta": float(end_ep.get("theta", stheta))},
@@ -499,22 +560,35 @@ class ScanStep(BaseStep):
                 }
 
             for t in worker_threads:
-                t.join(timeout=5.0)
+                t.join(timeout=min(5.0, max(0.0, self.timeout_sec - (time.monotonic() - started_at)))
+                       if new_contract else 5.0)
+                if new_contract and t.is_alive():
+                    inspection_errors.append("Camera inspection did not finish.")
+
+            if new_contract and inspect_state["seg_num"] != segments - 1:
+                inspection_errors.append("Shelf sweep did not capture every required segment.")
+            if new_contract and inspection_errors:
+                return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                        "message": inspection_errors[0], "reached_end": reached_end,
+                        "segments_completed": inspect_state["seg_num"]}
 
             # Capture final frame cleanly after stopping at end_endpoint
             self._report_sweep_progress(context, segments, segments, shelf)
             if settle_sec > 0:
                 time.sleep(settle_sec)
             _process_inspection(
-                self._inspect_live_frame(
-                    save_raw_dir=dataset_dir if save_dataset else None,
-                    file_prefix=f"{shelf_code}_seg{segments}",
-                ),
+                _inspect_frame(segments),
                 segments,
             )
             segments_completed = segments
         else:
+            if new_contract and length >= 0.05 and shelf_motion is None:
+                return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                        "message": "Shelf motion controller is unavailable.", "reached_end": False}
             for seg_idx in range(segments):
+                if new_contract and time.monotonic() - started_at > self.timeout_sec:
+                    return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                            "message": "Shelf scan timed out.", "reached_end": False}
                 if context.get("workflow_cancelled") or context.get("low_battery_preempt_requested"):
                     return {
                         "status": "error",
@@ -553,11 +627,22 @@ class ScanStep(BaseStep):
                 if settle_sec > 0:
                     time.sleep(settle_sec)
 
-                _inspect_burst(seg_idx + 1)
+                inspection = _inspect_frame(seg_idx + 1)
+                _process_inspection(inspection, seg_idx + 1)
+                if new_contract and inspection_errors:
+                    return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                            "message": inspection_errors[0], "reached_end": seg_idx == segments - 1,
+                            "segments_completed": segments_completed}
                 segments_completed = seg_idx + 1
             reached_end = segments_completed >= segments
 
+        if new_contract and inspection_errors:
+            return {"status": "error", "type": "SCAN", "scan_status": "FAILED",
+                    "message": inspection_errors[0], "reached_end": reached_end}
         scanned_items = list(seen_qrs.values())
+        if new_contract:
+            scanned_items = [{key: item[key] for key in ("qr_code", "level_number", "is_tilted")}
+                             for item in scanned_items]
         context.set("scanned_items", scanned_items)
         context.set("missing_qr_books", missing_qr_books)
         context.set("tilted_books", tilted_books)
@@ -575,6 +660,9 @@ class ScanStep(BaseStep):
             "reached_end": reached_end,
             "duration_ms": int((time.monotonic() - started_at) * 1000),
         }
+        if new_contract:
+            for key in ("missing_qr_books", "missing_qr_count", "tilted_books", "tilted_count"):
+                result.pop(key, None)
         context.set("last_scan", result)
         return result
 
@@ -582,21 +670,30 @@ class ScanStep(BaseStep):
         self,
         save_raw_dir: Optional[str] = None,
         file_prefix: str = "shelf",
+        timeout_sec: Optional[float] = None,
+        with_overlay: bool = True,
     ) -> Dict[str, Any]:
+        vision_mode = str(os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or "local").strip().lower()
+        if vision_mode == "remote":
+            return self._inspect_remote_frame(timeout_sec=timeout_sec, with_overlay=with_overlay)
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
         parsed = urlparse(device)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 9011
+        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
         try:
-            with socket.create_connection((host, port), timeout=5.0) as conn:
-                conn.settimeout(12.0)
-                req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": True}
+            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
+                req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": with_overlay}
                 if save_raw_dir:
                     req_payload["save_raw_dir"] = save_raw_dir
                     req_payload["file_prefix"] = file_prefix
                 conn.sendall(json.dumps(req_payload).encode("utf-8") + b"\n")
                 chunks: list[bytes] = []
                 while True:
+                    remaining = deadline - time.monotonic() if deadline is not None else 12.0
+                    if remaining <= 0:
+                        return {"status": "error", "message": "Shelf scan timed out."}
+                    conn.settimeout(min(12.0, remaining))
                     chunk = conn.recv(65536)
                     if not chunk:
                         break
@@ -606,6 +703,73 @@ class ScanStep(BaseStep):
             raw = b"".join(chunks).decode("utf-8").strip()
             data = json.loads(raw) if raw else {}
             return data if isinstance(data, dict) else {"status": "error"}
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
+
+    def _inspect_remote_frame(
+        self,
+        timeout_sec: Optional[float] = None,
+        with_overlay: bool = False,
+    ) -> Dict[str, Any]:
+        context = getattr(self, "_active_context", None)
+        base_url = str(
+            os.getenv("LIBOT_BACKEND_URL")
+            or self.config.get("backend_base_url")
+            or (context.get("backend_base_url") if context is not None else "")
+            or ""
+        ).strip().rstrip("/")
+        if not base_url:
+            return {"status": "error", "message": "backend_base_url is required for remote inventory vision."}
+
+        device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
+        parsed = urlparse(device)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9011
+        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
+        try:
+            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
+                conn.sendall(json.dumps({"command": "capture"}).encode("utf-8") + b"\n")
+                chunks: list[bytes] = []
+                while True:
+                    remaining = deadline - time.monotonic() if deadline is not None else 8.0
+                    if remaining <= 0:
+                        return {"status": "error", "message": "Camera capture timed out."}
+                    conn.settimeout(min(8.0, remaining))
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+            raw = b"".join(chunks).decode("utf-8").strip()
+            capture = json.loads(raw) if raw else {}
+            image_base64 = capture.get("image_base64") if isinstance(capture, dict) else None
+            if not image_base64:
+                return {"status": "error", "message": str(capture.get("message") if isinstance(capture, dict) else "Camera capture failed.")}
+
+            remaining = deadline - time.monotonic() if deadline is not None else 12.0
+            if remaining <= 0:
+                return {"status": "error", "message": "Remote vision inspection timed out."}
+            body = json.dumps({"image_base64": image_base64, "with_overlay": with_overlay}).encode("utf-8")
+            req = urllib_request.Request(
+                f"{base_url}/api/workflow-data/inventory/inspect-frame",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            mqtt_transport = self.config.get("_mqtt_transport")
+            if mqtt_transport is not None and hasattr(mqtt_transport, "media_access_token"):
+                req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
+            with urllib_request.urlopen(req, timeout=min(15.0, remaining)) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            if isinstance(result, dict):
+                if "sequence" not in result and isinstance(capture, dict) and "sequence" in capture:
+                    result["sequence"] = capture["sequence"]
+                return result
+            return {"status": "error", "message": "Remote vision returned an invalid response."}
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            return {"status": "error", "message": f"Remote vision HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
@@ -623,9 +787,8 @@ class ScanStep(BaseStep):
             return
         max_tilt = max((abs(float(b.get("tilt_angle_deg", 0.0))) for b in tilted_books), default=0.0)
         body = {
-            "jobId": str(context.get("job_id") or context.get("task_id") or ""),
-            "executionId": str(context.get("execution_id") or ""),
-            "runtimeId": str(context.get("runtime_id") or "real"),
+            "jobId": str(context.get("job_id") or ""),
+            "execution_mode": str(context.get("execution_mode") or "real"),
             "shelfId": str(shelf.get("shelf_id") or ""),
             "shelfCode": str(shelf.get("shelf_code") or shelf.get("shelf_name") or ""),
             "observationId": str(uuid.uuid4()),
@@ -647,14 +810,12 @@ class ScanStep(BaseStep):
         shelf: Dict[str, Any],
     ) -> None:
         mqtt_transport = self.config.get("_mqtt_transport")
-        job_id = str(context.get("job_id") or context.get("task_id") or "")
-        execution_id = str(context.get("execution_id") or "")
-        if mqtt_transport is None or not job_id or not execution_id:
+        job_id = str(context.get("job_id") or "")
+        if mqtt_transport is None or not job_id:
             return
         body = {
             "jobId": job_id,
-            "executionId": execution_id,
-            "runtimeId": str(context.get("runtime_id") or "real"),
+            "execution_mode": str(context.get("execution_mode") or "real"),
             "status": "RUNNING",
             "currentStepId": str(self.config.get("id") or "I50"),
             "stepName": str(self.name or "SWEEP_AND_SCAN_SHELF"),

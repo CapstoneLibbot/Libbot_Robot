@@ -83,10 +83,10 @@ def test_inventory_alignment_failure_reports_nav_result_and_actual_goal(monkeypa
     context.set("current_shelf", {"shelf_id": "shelf-1", "start_endpoint": start, "end_endpoint": end})
     monkeypatch.setattr("steps.move.NavigationController.navigate", lambda self, goal: {
         "move_status": "COMPLETED", "nav2_result_code": "SUCCEEDED"})
-    def fail_alignment(self, target, context):
+    def fail_alignment(self, context):
         raise RuntimeError("Shelf scan movement timed out")
-    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.move_to", fail_alignment)
-    step = MoveStep({"_inventory_shelf_scan": True, "_runtime_gateway": gateway})
+    monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_to_shelf", fail_alignment)
+    step = MoveStep({"_inventory_shelf_scan": True, "require_lidar_shelf_alignment": True, "_runtime_gateway": gateway})
     result = step.execute(context)
     assert result["move_status"] == "FAILED"
     assert result["error_code"] == "SHELF_ALIGNMENT_FAILED"
@@ -109,7 +109,7 @@ def test_initial_alignment_shifts_temporary_path_for_single_or_two_endpoints(mon
     monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.wait_stopped", lambda *args: None)
     monkeypatch.setattr("hardware.shelf_motion.ShelfMotionController.align_to_shelf", lambda *args: {
         "clearance_m": 0.4, "pose": {"x": 0.1, "y": 0.0, "yaw": 0.0}})
-    result = MoveStep({"_inventory_shelf_scan": True, "_runtime_gateway": gateway}).execute(context)
+    result = MoveStep({"_inventory_shelf_scan": True, "require_lidar_shelf_alignment": True, "_runtime_gateway": gateway}).execute(context)
     assert result["move_status"] == "COMPLETED"
     assert context.get("inventory_scan_start")["x"] == pytest.approx(0.1)
     assert context.get("inventory_scan_start")["endpoint_id"] == "a"
@@ -167,7 +167,7 @@ def run_inventory(monkeypatch, distance, scans, blocked=False):
     engine = WorkflowEngine({"runtime": {"backend_url": "http://backend"}}, gateway)
     start = {"endpoint_id": "a", "x": 0.0, "y": 0.0, "theta": 0.0, "map_id": "map-1"}
     end = {"endpoint_id": "b", "x": 0.0, "y": distance, "theta": 0.0, "map_id": "map-1"}
-    engine.context.update_variables({"runtime_id": "sim", "scan_queue": scans,
+    engine.context.update_variables({"execution_mode": "sim", "scan_queue": scans,
         "current_shelf": {"shelf_id": "shelf-1", "start_endpoint": start, "end_endpoint": end}})
     monkeypatch.setattr("steps.move.NavigationController.navigate", lambda self, goal: {
         "move_status": "COMPLETED", "final_pose": start})
@@ -215,7 +215,8 @@ def test_scan_targets_use_15cm_segments_and_finish_at_endpoint(monkeypatch, dire
     scan = [{"qr_code": "A", "level_number": 1}]
     result, _, targets, _ = run_inventory(monkeypatch, direction * distance, [scan] * len(expected))
     assert result["status"] == "ok", result
-    assert [target["y"] for target in targets] == pytest.approx([direction * value for value in expected])
+    # Navigation reaches the initial endpoint; move_to only performs the subsequent lateral segments.
+    assert [target["y"] for target in targets] == pytest.approx([direction * value for value in expected[1:]])
     segments = [item["result"] for item in result["results"] if item["step"] == "MOVE_ALONG_INVENTORY_SHELF"]
     assert [item["actual_displacement_m"] for item in segments] == pytest.approx(
         [b - a for a, b in zip(expected, expected[1:])])
@@ -255,7 +256,7 @@ def test_expansion_keeps_definition_and_avoids_id_collision():
 
 def test_scan_does_not_move_robot():
     context = RobotContext()
-    context.update_variables({"runtime_id": "sim", "scan_queue": [[{"qr_code": "A", "level_number": 1}]],
+    context.update_variables({"execution_mode": "sim", "scan_queue": [[{"qr_code": "A", "level_number": 1}]],
                               "inventory_scanned_items": [], "inventory_scan_complete": False})
     step = ScanStep({"_inventory_shelf_scan": True, "scan_type": "QR", "target_type": "BOOK"})
     assert step.execute(context)["scanned_items"][0]["qr_code"] == "A"
@@ -269,7 +270,7 @@ def test_multiple_shelves_clear_previous_scan_and_generate_report(monkeypatch):
         return {"shelf_id": name,
             "start_endpoint": {"endpoint_id": name + "1", "x": 0.0, "y": y, "theta": 0.0, "map_id": "map-1"},
             "end_endpoint": {"endpoint_id": name + "2", "x": 0.0, "y": y + 0.2, "theta": 0.0, "map_id": "map-1"}}
-    engine.context.update_variables({"runtime_id": "sim", "current_shelf": shelf_data("A", 0),
+    engine.context.update_variables({"execution_mode": "sim", "current_shelf": shelf_data("A", 0),
         "scan_queue": [[{"qr_code": code, "level_number": 1}] for code in ("A", "A", "A", "B", "B", "B")]})
     monkeypatch.setattr("steps.move.NavigationController.navigate", lambda self, goal: {
         "move_status": "COMPLETED", "final_pose": goal["target"]})

@@ -326,7 +326,7 @@ def test_segment_completion_uses_corrected_temporary_route(monkeypatch):
         def align_and_shift_path(self, ctx):
             shift_scan_path(ctx, 0.1, 0.0)
             return {"clearance_m": 0.4, "shift_x": 0.1, "shift_y": 0.0}
-    step = MoveStep({"movement_mode": "SHELF_SCAN"})
+    step = MoveStep({"movement_mode": "MOVE_ALONG_SHELF"})
     step.runtime_gateway = Gateway()
     step.shelf_motion = Motion()
     result = step._move_inventory_segment(context)
@@ -355,7 +355,7 @@ def test_final_segment_checks_stopped_position_before_completion(converges):
         def wait_stopped(self, ctx): pass
         def align_and_shift_path(self, ctx): return {"clearance_m": 0.4, "shift_x": 0.0, "shift_y": 0.0}
         def stop(self): pass
-    step = MoveStep({"movement_mode": "SHELF_SCAN"})
+    step = MoveStep({"movement_mode": "MOVE_ALONG_SHELF"})
     step.runtime_gateway, step.shelf_motion = gateway, Motion()
     result = step._move_inventory_segment(context)
     assert step.shelf_motion.calls == (2 if converges else 3)

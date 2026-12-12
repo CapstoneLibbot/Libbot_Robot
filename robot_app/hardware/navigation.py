@@ -13,11 +13,11 @@ class NavigationController:
 
     def __init__(self, settings: Optional[Dict[str, Any]] = None):
         self.settings = settings or {}
-        self.runtime_id = os.getenv(
-            "LIBOT_RUNTIME_ID",
-            str(self.settings.get("runtime_id", "real")),
+        self.execution_mode = os.getenv(
+            "LIBOT_EXECUTION_MODE",
+            str(self.settings.get("execution_mode", "real")),
         ).strip().lower()
-        self.use_sim_time = self.runtime_id == "sim"
+        self.use_sim_time = self.execution_mode == "sim"
         self.action_name = self.settings.get(
             "action_name",
             "/navigate_to_pose",
@@ -28,8 +28,21 @@ class NavigationController:
     def navigate(self, goal: Dict[str, Any]) -> Dict[str, Any]:
         started_at = time.monotonic()
         target = goal.get("target") or {}
-        timeout_sec = float(goal.get("timeout_sec") or 60.0)
-        deadline = min(started_at + timeout_sec, float(goal.get("deadline_monotonic") or float("inf")))
+        raw_timeout = goal.get("timeout_sec")
+        timeout_sec = float(raw_timeout) if raw_timeout is not None else None
+        raw_deadline = goal.get("deadline_monotonic")
+        deadlines = []
+        if timeout_sec is not None:
+            deadlines.append(started_at + timeout_sec)
+        if raw_deadline is not None:
+            deadlines.append(float(raw_deadline))
+        deadline: Optional[float] = min(deadlines) if deadlines else None
+
+        def _remaining(cap_sec: Optional[float] = None) -> Optional[float]:
+            if deadline is None:
+                return cap_sec
+            rem = max(0.0, deadline - time.monotonic())
+            return min(cap_sec, rem) if cap_sec is not None else rem
 
         if "x" not in target or "y" not in target:
             return self._result(
@@ -91,7 +104,7 @@ class NavigationController:
                 self.action_name,
             )
 
-            if not action_client.wait_for_server(timeout_sec=max(0.0, min(10.0, deadline - time.monotonic()))):
+            if not action_client.wait_for_server(timeout_sec=_remaining(10.0)):
                 return self._result(
                     "FAILED",
                     "NAV2_UNAVAILABLE",
@@ -136,7 +149,7 @@ class NavigationController:
             rclpy.spin_until_future_complete(
                 node,
                 send_future,
-                timeout_sec=max(0.0, min(10.0, deadline - time.monotonic())),
+                timeout_sec=_remaining(10.0),
             )
 
             if not send_future.done():
@@ -165,7 +178,7 @@ class NavigationController:
             rclpy.spin_until_future_complete(
                 node,
                 result_future,
-                timeout_sec=max(0.0, deadline - time.monotonic()),
+                timeout_sec=_remaining(),
             )
 
             if not result_future.done():
@@ -201,7 +214,9 @@ class NavigationController:
                     "FAILED",
                     result_code,
                     started_at,
-                    f"Navigation exceeded {timeout_sec} seconds.{detail}",
+                    f"Navigation exceeded {timeout_sec} seconds.{detail}"
+                    if timeout_sec is not None
+                    else f"Navigation timed out.{detail}",
                 )
 
             wrapped_result = result_future.result()

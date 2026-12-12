@@ -90,10 +90,10 @@ class RobotRuntimeGateway:
     def __init__(self, settings: Optional[Dict[str, Any]] = None, mqtt_transport: Any = None):
         config = settings or {}
         runtime = config.get("runtime", {})
-        self.runtime_id = str(
-            os.getenv("LIBOT_RUNTIME_ID", runtime.get("id", "real"))
+        self.execution_mode = str(
+            os.getenv("LIBOT_EXECUTION_MODE", runtime.get("id", "real"))
         ).strip().lower()
-        self.use_sim_time = self.runtime_id == "sim"
+        self.use_sim_time = self.execution_mode == "sim"
         self.simulation_world = str(os.getenv("LIBOT_SIM_WORLD", "library")).strip()
         self.simulation_speed = 1
         self.backend_url = os.getenv(
@@ -230,7 +230,7 @@ class RobotRuntimeGateway:
         if not rclpy.ok():
             rclpy.init(args=None)
         self._node = rclpy.create_node(
-            f"libot_runtime_gateway_{self.runtime_id}",
+            f"libot_runtime_gateway_{self.execution_mode}",
             parameter_overrides=[
                 Parameter("use_sim_time", value=self.use_sim_time)
             ],
@@ -310,7 +310,7 @@ class RobotRuntimeGateway:
         threading.Thread(target=self._executor.spin, daemon=True).start()
         threading.Thread(target=self._telemetry_loop, daemon=True).start()
         threading.Thread(target=self._map_retry_loop, daemon=True).start()
-        if self.runtime_id == "real":
+        if self.execution_mode == "real":
             threading.Thread(target=self._auto_navigation_loop, daemon=True).start()
 
     def stop(self) -> None:
@@ -1074,10 +1074,10 @@ class RobotRuntimeGateway:
         return yaml_path, pgm_path
 
     @staticmethod
-    def _controller_profile_for_runtime(runtime_id: str) -> str:
+    def _controller_profile_for_runtime(execution_mode: str) -> str:
         return (
             "diff_drive"
-            if str(runtime_id).strip().lower() == "sim"
+            if str(execution_mode).strip().lower() == "sim"
             else "mecanum"
         )
 
@@ -1170,7 +1170,7 @@ class RobotRuntimeGateway:
                 self._last_map_post = 0.0
                 self.error = None
             controller_profile = self._controller_profile_for_runtime(
-                self.runtime_id
+                self.execution_mode
             )
             defer_navigation_activation = not self.use_sim_time
             self._navigation_process = subprocess.Popen(
@@ -1402,7 +1402,7 @@ class RobotRuntimeGateway:
         values = self._pose_values(pose)
         if values is None:
             return self._failure("Initial pose requires finite x, y and yaw values.")
-        if self.runtime_id == "sim":
+        if self.execution_mode == "sim":
             self._update_pose_from_tf()
             return {
                 "status": "accepted",
@@ -2647,7 +2647,7 @@ class RobotRuntimeGateway:
         timer.start()
 
     def _on_amcl_pose(self, message: Any) -> None:
-        if self.runtime_id == "sim":
+        if self.execution_mode == "sim":
             return
         pose = message.pose.pose
         with self._lock:
@@ -2829,10 +2829,10 @@ class RobotRuntimeGateway:
         with self._lock:
             self.pose = pose
             self._record_patrol_pose_locked(pose)
-            if self.runtime_id == "sim":
+            if self.execution_mode == "sim":
                 self.localization_state = "LOCALIZED"
             if (
-                self.runtime_id == "sim"
+                self.execution_mode == "sim"
                 and self._navigation_process is not None
                 and self._navigation_process.poll() is None
             ):
@@ -2910,7 +2910,7 @@ class RobotRuntimeGateway:
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_map(payload)
             return
-        req = request.Request(f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/map",
+        req = request.Request(f"{self.backend_url}/api/robot-runtimes/{self.execution_mode}/map",
                               data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
                               method="POST", headers={"Content-Type": "application/json"})
         try:
@@ -3043,7 +3043,7 @@ class RobotRuntimeGateway:
         else:
             body = json.dumps(payload).encode("utf-8")
             req = request.Request(
-                f"{self.backend_url}/api/robot-runtimes/{self.runtime_id}/telemetry",
+                f"{self.backend_url}/api/robot-runtimes/{self.execution_mode}/telemetry",
                 data=body,
                 method="POST",
                 headers={"Content-Type": "application/json"},

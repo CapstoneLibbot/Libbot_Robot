@@ -94,8 +94,8 @@ class WorkflowEngine:
     def execute_step(self, step_def: Dict[str, Any]) -> Dict[str, Any]:
         started_at = datetime.now(timezone.utc).isoformat()
         configuration = step_def.get("params") if isinstance(step_def.get("params"), dict) else step_def
-        runtime_id = str(self.context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID") or "real").lower()
-        if (runtime_id != "sim"
+        execution_mode = str(self.context.get("execution_mode") or "real").lower()
+        if (execution_mode != "sim"
                 and str(step_def.get("type", "")).upper() == "SCAN"
                 and str(configuration.get("sensor", "")).lower() == "patrol_observation"
                 and self.runtime_gateway is not None):
@@ -123,8 +123,9 @@ class WorkflowEngine:
         succeeded = self._result_succeeded(step_type, result, configuration)
         finished_at = datetime.now(timezone.utc).isoformat()
         error = None if succeeded else str(result.get("message") or result.get("error") or "Step failed.") if isinstance(result, dict) else "Step failed."
+        step_id = self._step_identifier(step_def) or step.name
         return {
-            "step_id": str(step_def.get("id", step.name)),
+            "step_id": step_id,
             "type": step_type,
             "status": "SUCCEEDED" if succeeded else "FAILED",
             "data": result,
@@ -140,6 +141,22 @@ class WorkflowEngine:
         }
 
     @staticmethod
+    def _step_identifier(step: Dict[str, Any], fallback_index: Optional[int] = None) -> str:
+        for key in ("id", "sequence", "name"):
+            value = step.get(key)
+            if value is not None and str(value).strip() != "":
+                return str(value).strip()
+        return str(fallback_index) if fallback_index is not None else ""
+
+    @staticmethod
+    def _step_name(step: Dict[str, Any], fallback_id: str = "") -> str:
+        for key in ("name", "type"):
+            value = step.get(key)
+            if value is not None and str(value).strip() != "":
+                return str(value).strip()
+        return fallback_id
+
+    @staticmethod
     def _result_succeeded(step_type: str, result: Any, configuration: Optional[Dict[str, Any]] = None) -> bool:
         if not isinstance(result, dict):
             return True
@@ -151,7 +168,7 @@ class WorkflowEngine:
         if step_type == "SCAN":
             return result.get("status") == "scanned"
         if step_type == "END":
-            return str(result.get("workflow_status", "")).upper() == "SUCCEEDED"
+            return str(result.get("workflow_status", "")).upper() in {"SUCCEEDED", "FAILED", "CANCELLED"}
         return result.get("status") not in {"error", "failed", "timeout"}
 
     def _apply_output_mapping(self, step_def: Dict[str, Any], step_result: Dict[str, Any]) -> None:
@@ -161,12 +178,13 @@ class WorkflowEngine:
         result = step_result.get("result", {})
         for source_path, context_key in mapping.items():
             value: Any = result
+            found = True
             for part in str(source_path).split("."):
-                if not isinstance(value, dict):
-                    value = None
+                if not isinstance(value, dict) or part not in value:
+                    found = False
                     break
-                value = value.get(part)
-            if context_key and value is not None:
+                value = value[part]
+            if context_key and found:
                 self.context.set(str(context_key), value)
 
     def _step_succeeded(
@@ -188,6 +206,9 @@ class WorkflowEngine:
         if step_type == "SCAN":
             return result.get("status") == "scanned"
 
+        if step_type == "END":
+            return self._result_succeeded("END", result)
+
         if step_type == "WAIT":
             if result.get("status") in {"waited", "event"}:
                 return True
@@ -208,45 +229,52 @@ class WorkflowEngine:
         self,
         step_defs: List[Dict[str, Any]],
         fail_fast: bool = True,
-        task_id: Any = None,
-        execution_id: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         try:
             step_defs = self._expand_inventory_workflow(step_defs)
         except (TypeError, ValueError) as exc:
-            return {"status": "error", "task_id": task_id, "requested_count": len(step_defs),
+            return {"status": "error", "job_id": job_id, "requested_count": len(step_defs),
                     "completed_count": 0, "failed_step": None, "error": str(exc), "results": []}
         validation_error = self._validate_steps(step_defs)
         if validation_error:
-            return {"status": "error", "task_id": task_id, "requested_count": len(step_defs),
+            return {"status": "error", "job_id": job_id, "requested_count": len(step_defs),
                     "completed_count": 0, "failed_step": None, "error": validation_error, "results": []}
         results = []
         failed_step = None
         failure_message = None
         indexed = {
-            str(step.get("id", step.get("name", index))): (index, step)
+            self._step_identifier(step, index): (index, step)
             for index, step in enumerate(step_defs)
         }
         index = 0
         visited = 0
         endpoint_targets = self.context.get("target_endpoints")
         route_factor = len(endpoint_targets) + 2 if isinstance(endpoint_targets, list) else 4
+        for definition in step_defs:
+            params = definition.get("params", {})
+            payload = params.get("payload", {}) if isinstance(params, dict) else {}
+            shelves = payload.get("shelves") if isinstance(payload, dict) else None
+            if isinstance(shelves, list):
+                route_factor = max(route_factor, len(shelves) + 2)
         maximum_steps = max(len(step_defs) * min(max(route_factor, 4), 502), 1)
         budgeted_shelves = set()
 
         while 0 <= index < len(step_defs) and visited < maximum_steps:
-            if execution_id is not None and (
-                    self._is_cancelled(execution_id)
-                    or self._is_low_battery_preempt_requested(execution_id)):
+            if job_id is not None and (
+                    self._is_cancelled(job_id)
+                    or self._is_low_battery_preempt_requested(job_id)):
                 break
             step_def = step_defs[index]
-            if execution_id is not None:
-                self._set_current_step(execution_id, step_def)
+            self.context.update_metadata(step_visit_id=str(uuid.uuid4()))
+            if job_id is not None:
+                self._set_current_step(job_id, step_def)
             try:
                 step_result = self.execute_step(step_def)
             except Exception as exc:
+                err_step_id = self._step_identifier(step_def, index) or f"step-{index + 1}"
                 step_result = {
-                    "step_id": str(step_def.get("id", step_def.get("name", f"step-{index + 1}"))),
+                    "step_id": err_step_id,
                     "type": str(step_def.get("type", "")).upper(),
                     "status": "FAILED",
                     "data": {"status": "error", "message": str(exc)},
@@ -255,7 +283,7 @@ class WorkflowEngine:
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "finished_at": datetime.now(timezone.utc).isoformat(),
                     "engine_status": "ok",
-                    "step": step_def.get("name", step_def.get("id", f"step-{index + 1}")),
+                    "step": self._step_name(step_def, err_step_id),
                     "step_type": str(step_def.get("type", "")).upper(),
                     "result": {"status": "error", "message": str(exc)},
                 }
@@ -263,15 +291,18 @@ class WorkflowEngine:
             results.append(step_result)
             visited += 1
             succeeded = self._step_succeeded(step_result, step_def)
-            if succeeded and step_def.get("name") == "MOVE_TO_INVENTORY_SHELF" and self.context.get("inventory_scan_segments"):
+            move_params = step_def.get("params") if isinstance(step_def.get("params"), dict) else step_def
+            inventory_move = step_def.get("name") == "MOVE_TO_INVENTORY_SHELF" or (
+                step_def.get("type") == "MOVE" and move_params.get("target") == "${selected_shelf.start_endpoint}")
+            if succeeded and inventory_move and self.context.get("inventory_scan_segments"):
                 shelf = self.context.get("current_shelf") or {}
                 shelf_id = str(shelf.get("shelf_id", ""))
                 if shelf_id and shelf_id not in budgeted_shelves:
                     budgeted_shelves.add(shelf_id)
                     maximum_steps += 3 * int(self.context.get("inventory_scan_segments")) + 15
-            if execution_id is not None:
+            if job_id is not None:
                 with self.lock:
-                    execution = self.executions.get(execution_id)
+                    execution = self.executions.get(job_id)
                     if execution is not None:
                         execution["last_result"] = step_result.get("result")
                         if succeeded:
@@ -279,15 +310,19 @@ class WorkflowEngine:
                         else:
                             detail = step_result.get("result", {})
                             execution["last_error"] = detail.get("message") or detail.get("error") or f"Step {step_result.get('step')} failed."
+                            print(
+                                f"[Workflow {job_id}] Step {execution.get('current_step')} ({step_result.get('step_type')}) FAILED: {execution['last_error']}",
+                                flush=True,
+                            )
                 self._publish_execution(
-                    execution_id,
+                    job_id,
                     "STEP_COMPLETED" if succeeded else "STEP_FAILED",
                     result=step_result.get("result"),
                     error=None if succeeded else str(step_result.get("result", {}).get("message") or step_result.get("result", {}).get("error") or f"Step {step_result.get('step')} failed."),
                 )
 
             # A low-battery request takes effect only after the current step returns.
-            if execution_id is not None and self._is_low_battery_preempt_requested(execution_id):
+            if job_id is not None and self._is_low_battery_preempt_requested(job_id):
                 break
 
             if str(step_result.get("step_type", "")).upper() == "END":
@@ -331,11 +366,11 @@ class WorkflowEngine:
         from hardware.inventory_detection import finish_inventory_detection
         finish_inventory_detection(self.context, sweep_completed=False)
 
-        low_battery_preempted = execution_id is not None and self._is_low_battery_preempt_requested(execution_id)
-        cancelled = execution_id is not None and self._is_cancelled(execution_id)
+        low_battery_preempted = job_id is not None and self._is_low_battery_preempt_requested(job_id)
+        cancelled = job_id is not None and self._is_cancelled(job_id)
         return {
             "status": "cancelled" if cancelled or low_battery_preempted else "error" if failed_step else "ok",
-            "task_id": task_id,
+            "job_id": job_id,
             "requested_count": len(step_defs),
             "completed_count": len(results),
             "failed_step": failed_step,
@@ -348,16 +383,19 @@ class WorkflowEngine:
         """Expand the backend's inventory scan into actual robot-side steps."""
         expanded = copy.deepcopy(steps)
         scan = next((s for s in expanded if isinstance(s, dict) and
-                     s.get("name") == "SCAN_QR_ON_BOTH_SHELF_LEVELS" and s.get("type") == "SCAN"), None)
+                     s.get("type") == "SCAN" and (s.get("name") == "SCAN_QR_ON_BOTH_SHELF_LEVELS"
+                         or (isinstance(s.get("params"), dict) and (s["params"].get("_inventory_shelf_scan")
+                             or s["params"].get("sweep_shelf"))))), None)
         move = next((s for s in expanded if isinstance(s, dict) and
-                     s.get("name") == "MOVE_TO_INVENTORY_SHELF" and s.get("type") == "MOVE"), None)
+                     s.get("type") == "MOVE" and (s.get("name") == "MOVE_TO_INVENTORY_SHELF"
+                         or (isinstance(s.get("params"), dict) and s["params"].get("target") == "${selected_shelf.start_endpoint}"))), None)
         if scan is None or move is None or not isinstance(scan.get("params"), dict):
             return expanded
         move_params = move.get("params") if isinstance(move.get("params"), dict) else move
         scan_params = scan.get("params") if isinstance(scan.get("params"), dict) else scan
         shelf_scan_enabled = (
             bool(move_params.get("_inventory_shelf_scan"))
-            or move_params.get("movement_mode") == "SHELF_SCAN"
+            or move_params.get("movement_mode") == "MOVE_ALONG_SHELF"
             or bool(scan_params.get("_inventory_shelf_scan"))
         )
         if not shelf_scan_enabled:
@@ -379,7 +417,7 @@ class WorkflowEngine:
         repeated_scan.update(id=scan_id, name="SCAN_INVENTORY_POSITION")
         repeated_scan["transitions"]["on_success"] = evaluate_id
         lateral = {"id": move_id, "type": "MOVE", "name": "MOVE_ALONG_INVENTORY_SHELF",
-                   "params": {"movement_mode": "SHELF_SCAN"}, "output_mapping": {},
+                   "params": {"movement_mode": "MOVE_ALONG_SHELF"}, "output_mapping": {},
                    "transitions": {"on_success": scan_id, "on_error": error_id, "on_timeout": error_id}, "policy": {}}
         evaluate = {"id": evaluate_id, "type": "EVALUATE", "name": "CHECK_INVENTORY_SHELF_END",
                     "params": {"left": "${inventory_scan_complete}", "operator": "EQUAL", "right": True},
@@ -420,84 +458,83 @@ class WorkflowEngine:
             return transitions.get("on_timeout", transitions.get("on_timeout_step", transitions.get("on_error")))
         return transitions.get("on_error")
 
-    def _run_execution(self, execution_id: str, steps: List[Dict[str, Any]], task_id: Any) -> None:
+    def _run_execution(self, job_id: str, steps: List[Dict[str, Any]]) -> None:
         with self.lock:
-            execution = self.executions.get(execution_id, {})
+            execution = self.executions.get(job_id, {})
             cancelled_before_start = execution.get("status") == "cancelled"
-            self.executions[execution_id] = {
+            self.executions[job_id] = {
                 **execution,
                 "status": "cancelled" if cancelled_before_start else "running",
-                "task_id": task_id,
-                "job_id": task_id,
-                "runtime_id": execution.get("runtime_id") or self.context.get("runtime_id"),
+                "job_id": job_id,
+                "execution_mode": execution.get("execution_mode") or self.context.get("execution_mode"),
                 "current_step": None,
                 "current_step_name": None,
                 "current_step_type": None,
                 "expected_event_type": None,
                 "allowed_values": [],
             }
-        result = ({"status": "cancelled", "task_id": task_id, "requested_count": len(steps),
+        result = ({"status": "cancelled", "job_id": job_id, "requested_count": len(steps),
                    "completed_count": 0, "failed_step": None}
-                  if cancelled_before_start else self.run_steps(steps, task_id=task_id, execution_id=execution_id))
+                  if cancelled_before_start else self.run_steps(steps, job_id=job_id))
         if (not cancelled_before_start
-                and self._is_low_battery_preempt_requested(execution_id)
+                and self._is_low_battery_preempt_requested(job_id)
                 and result.get("status") != "cancelled"):
             result["status"] = "cancelled"
             result["error"] = "LOW_BATTERY: job interrupted at a safe step boundary."
         completion_reported = False
         should_return_to_park = result.get("status") in {"ok", "error"}
         if should_return_to_park:
-            idle_wait_event = self._prepare_for_next_task_wait(execution_id)
+            idle_wait_event = self._prepare_for_next_task_wait(job_id, result)
             # Report the terminal job state before the idle grace period so the UI can
             # update immediately while the robot stays available for another task.
-            completion_reported = self._report_completion(task_id, execution_id, result)
+            completion_reported = self._report_completion_with_retries(job_id, result)
             if idle_wait_event is not None:
-                should_return_to_park = self._wait_for_next_task(execution_id, idle_wait_event, result)
+                should_return_to_park = self._wait_for_next_task(job_id, idle_wait_event, result)
         if should_return_to_park:
-            self._return_to_wait_point(execution_id, result)
+            self._return_to_wait_point(job_id, result)
         final_status = "cancelled" if result.get("status") == "cancelled" else "completed" if result.get("status") == "ok" else "failed"
         with self.lock:
-            self.executions[execution_id] = {
-                **self.executions.get(execution_id, {}),
+            self.executions[job_id] = {
+                **self.executions.get(job_id, {}),
                 "status": final_status,
-                "task_id": task_id,
                 "expected_event_type": None,
                 "allowed_values": [],
                 "result": result,
             }
         if not completion_reported:
-            self._publish_execution(execution_id, final_status.upper(), result=result)
-            self._report_completion(task_id, execution_id, result)
+            self._publish_execution(job_id, final_status.upper(), result=result)
+            self._report_completion_with_retries(job_id, result)
         with self.lock:
-            queued_charge = self._queued_auto_charge if self.executions.get(execution_id, {}).get("low_battery_preempt_requested") else None
+            queued_charge = self._queued_auto_charge if self.executions.get(job_id, {}).get("low_battery_preempt_requested") else None
             if queued_charge is not None:
                 self._queued_auto_charge = None
         if queued_charge is not None:
             self._start_workflow(queued_charge, allow_safe_queue=True)
 
-    def _prepare_for_next_task_wait(self, execution_id: str) -> Optional[threading.Event]:
+    def _prepare_for_next_task_wait(self, job_id: str, result: Dict[str, Any]) -> Optional[threading.Event]:
         with self.lock:
-            execution = self.executions.get(execution_id)
+            execution = self.executions.get(job_id)
             if execution is None:
                 return None
-            runtime_id = str(execution.get("runtime_id") or self.context.get("runtime_id") or "real").lower()
+            execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "real").lower()
             workflow_type = str(execution.get("workflow_type") or "").upper()
             if (
-                runtime_id != "real"
+                execution_mode != "real"
                 or execution.get("is_auto_charge")
                 or workflow_type == "ROBOT_RETURN_AND_CHARGING"
             ):
                 return None
 
             wait_event = threading.Event()
-            execution["status"] = "completed"
+            execution["status"] = "completed" if result.get("status") == "ok" else "failed"
+            execution["result"] = result
             execution["waiting_for_next_task"] = True
-            self._idle_wait_events[execution_id] = wait_event
+            self._idle_wait_events[job_id] = wait_event
             return wait_event
 
     def _wait_for_next_task(
         self,
-        execution_id: str,
+        job_id: str,
         wait_event: threading.Event,
         workflow_result: Dict[str, Any],
     ) -> bool:
@@ -505,13 +542,13 @@ class WorkflowEngine:
 
         with self.lock:
             task_received = wait_event.is_set()
-            if self._idle_wait_events.get(execution_id) is wait_event:
-                self._idle_wait_events.pop(execution_id, None)
-            execution = self.executions.get(execution_id)
+            if self._idle_wait_events.get(job_id) is wait_event:
+                self._idle_wait_events.pop(job_id, None)
+            execution = self.executions.get(job_id)
             if execution is not None:
                 execution["waiting_for_next_task"] = False
                 # Reserve the robot for the PARK trip atomically with closing the task window.
-                if not task_received and execution.get("status") == "completed":
+                if not task_received and execution.get("status") in {"completed", "failed"}:
                     execution["status"] = "running"
 
         workflow_result["next_task_wait"] = {
@@ -524,27 +561,27 @@ class WorkflowEngine:
         }
         return not task_received
 
-    def _return_to_wait_point(self, execution_id: str, workflow_result: Dict[str, Any]) -> None:
+    def _return_to_wait_point(self, job_id: str, workflow_result: Dict[str, Any]) -> None:
         if workflow_result.get("status") not in {"ok", "error"}:
             return
         with self.lock:
-            execution = dict(self.executions.get(execution_id, {}))
-        runtime_id = str(execution.get("runtime_id") or self.context.get("runtime_id") or "real").lower()
+            execution = dict(self.executions.get(job_id, {}))
+        execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "real").lower()
         workflow_type = str(execution.get("workflow_type") or "").upper()
-        if runtime_id != "real" or execution.get("is_auto_charge") or workflow_type == "ROBOT_RETURN_AND_CHARGING":
+        if execution_mode != "real" or execution.get("is_auto_charge") or workflow_type == "ROBOT_RETURN_AND_CHARGING":
             return
 
         def record_skip(message: str) -> None:
             detail = {"status": "skipped", "message": message}
             workflow_result["return_to_wait_point"] = detail
             with self.lock:
-                current = self.executions.get(execution_id)
+                current = self.executions.get(job_id)
                 if current is not None:
                     current["return_to_wait_point"] = detail
                     current["last_error"] = message
             print(f"Could not return to PARK: {message}", flush=True)
 
-        if self._is_cancelled(execution_id) or self._is_low_battery_preempt_requested(execution_id):
+        if self._is_cancelled(job_id) or self._is_low_battery_preempt_requested(job_id):
             record_skip("Return was preempted by cancellation or low-battery handling.")
             return
 
@@ -558,7 +595,7 @@ class WorkflowEngine:
             record_skip(str(exc))
             return
 
-        if self._is_cancelled(execution_id) or self._is_low_battery_preempt_requested(execution_id):
+        if self._is_cancelled(job_id) or self._is_low_battery_preempt_requested(job_id):
             record_skip("Return was preempted by cancellation or low-battery handling.")
             return
 
@@ -573,7 +610,7 @@ class WorkflowEngine:
                 "timeout_sec": 180,
             },
         }
-        self._set_current_step(execution_id, step_def)
+        self._set_current_step(job_id, step_def)
         try:
             step_result = self.execute_step(step_def)
         except Exception as exc:
@@ -610,19 +647,19 @@ class WorkflowEngine:
         workflow_result["requested_count"] = int(workflow_result.get("requested_count", 0)) + 1
         workflow_result["completed_count"] = int(workflow_result.get("completed_count", 0)) + 1
         with self.lock:
-            current = self.executions.get(execution_id)
+            current = self.executions.get(job_id)
             if current is not None:
                 current["return_to_wait_point"] = detail
                 current["last_result"] = step_detail
                 current["last_error"] = error
         self._publish_execution(
-            execution_id,
+            job_id,
             "STEP_COMPLETED" if succeeded else "STEP_FAILED",
             result=step_detail,
             error=error,
         )
 
-    def _set_current_step(self, execution_id: str, step_def: Dict[str, Any]) -> None:
+    def _set_current_step(self, job_id: str, step_def: Dict[str, Any]) -> None:
         step_type = str(step_def.get("type", "WAIT")).upper()
         waits_for_event = (
             step_type == "WAIT"
@@ -630,14 +667,15 @@ class WorkflowEngine:
             and bool(step_def.get("event_type"))
         )
         with self.lock:
-            execution = self.executions.get(execution_id)
+            execution = self.executions.get(job_id)
             if execution is None:
                 return
             step_run_id = str(uuid.uuid4())
+            step_id = self._step_identifier(step_def)
             execution.update({
-                "current_step": str(step_def.get("id", step_def.get("name", ""))),
+                "current_step": step_id,
                 "current_step_run_id": step_run_id,
-                "current_step_name": str(step_def.get("name", step_def.get("id", ""))),
+                "current_step_name": self._step_name(step_def, step_id),
                 "current_step_type": step_type,
                 "expected_event_type": (
                     str(step_def.get("event_type")).upper() if waits_for_event else None
@@ -646,28 +684,27 @@ class WorkflowEngine:
                 "result_variable": step_def.get("result_variable") if waits_for_event else None,
                 "step_status": "waiting" if waits_for_event else "running",
             })
-        self._publish_execution(execution_id, "WAITING" if waits_for_event else "RUNNING")
+        self._publish_execution(job_id, "WAITING" if waits_for_event else "RUNNING")
 
     def _publish_execution(
         self,
-        execution_id: str,
+        job_id: str,
         status: str,
         result: Any = None,
         error: Optional[str] = None,
     ) -> None:
         with self.lock:
-            execution = dict(self.executions.get(execution_id, {}))
+            execution = dict(self.executions.get(job_id, {}))
         if result is None:
             result = execution.get("last_result")
-        job_id = execution.get("job_id") or execution.get("task_id")
+        job_id = execution.get("job_id")
         base_url = str(os.getenv("LIBOT_BACKEND_URL") or self.context.get("backend_base_url") or "").strip().rstrip("/")
         if not base_url or not job_id:
             return
         if error is None:
             error = execution.get("last_error")
         body = {
-            "executionId": execution_id,
-            "runtimeId": execution.get("runtime_id") or self.context.get("runtime_id"),
+            "execution_mode": self.context.get("execution_mode") or execution.get("execution_mode"),
             "status": status,
             "stepId": execution.get("current_step"),
             "stepRunId": execution.get("current_step_run_id"),
@@ -702,7 +739,18 @@ class WorkflowEngine:
         except OSError as exc:
             self.context.update_metadata(execution_callback_error=str(exc))
 
-    def _report_completion(self, job_id: Any, execution_id: str, result: Dict[str, Any]) -> bool:
+    def _report_completion_with_retries(self, job_id: Any, result: Dict[str, Any]) -> bool:
+        # Attempt to report completion up to 3 times, with increasing delays between attempts.
+        for attempt in range(3):
+            if self._report_completion(job_id, result):
+                return True
+            if not (os.getenv("LIBOT_BACKEND_URL") or self.context.get("backend_base_url")) or not job_id:
+                return False
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        return False
+
+    def _report_completion(self, job_id: Any, result: Dict[str, Any]) -> bool:
         base_url = str(
             os.getenv("LIBOT_BACKEND_URL") or self.context.get("backend_base_url") or ""
         ).strip().rstrip("/")
@@ -710,7 +758,6 @@ class WorkflowEngine:
             return False
         body = {
             "status": "CANCELLED" if result.get("status") == "cancelled" else "SUCCEEDED" if result.get("status") == "ok" else "FAILED",
-            "executionId": execution_id,
             "message": result.get("error") or result.get("failed_step")
                 or (result.get("return_to_wait_point") or {}).get("message"),
         }
@@ -740,14 +787,14 @@ class WorkflowEngine:
             self.context.update_metadata(completion_callback_error=str(exc))
             return False
 
-    def _is_cancelled(self, execution_id: str) -> bool:
+    def _is_cancelled(self, job_id: str) -> bool:
         with self.lock:
-            execution = self.executions.get(execution_id, {})
+            execution = self.executions.get(job_id, {})
             return execution.get("status") == "cancelled"
 
-    def _is_low_battery_preempt_requested(self, execution_id: str) -> bool:
+    def _is_low_battery_preempt_requested(self, job_id: str) -> bool:
         with self.lock:
-            return bool(self.executions.get(execution_id, {}).get("low_battery_preempt_requested"))
+            return bool(self.executions.get(job_id, {}).get("low_battery_preempt_requested"))
 
     def _submit_touch_event(self, event_type: str, data: Any) -> None:
         with self.lock:
@@ -768,7 +815,13 @@ class WorkflowEngine:
             if "params" in definition:
                 if not isinstance(definition.get("params"), dict):
                     return f"Step {index + 1} params must be an object."
-                for field in ("id", "name", "output_mapping", "transitions", "policy"):
+                has_id = isinstance(definition.get("id"), str) and bool(definition["id"].strip())
+                has_sequence = isinstance(definition.get("sequence"), str) and bool(definition["sequence"].strip())
+                if not (has_id or has_sequence):
+                    return f"Step {index + 1} envelope is missing 'id' or 'sequence'."
+                if has_id and not has_sequence and "name" not in definition:
+                    return f"Step {index + 1} envelope is missing 'name'."
+                for field in ("output_mapping", "transitions", "policy"):
                     if field not in definition:
                         return f"Step {index + 1} envelope is missing '{field}'."
                 if not isinstance(definition.get("output_mapping"), dict):
@@ -777,7 +830,7 @@ class WorkflowEngine:
                     return f"Step {index + 1} transitions must be an object."
                 if not isinstance(definition.get("policy"), dict):
                     return f"Step {index + 1} policy must be an object."
-            identifiers.append(str(definition.get("id", definition.get("name", index))))
+            identifiers.append(self._step_identifier(definition, index))
         if len(set(identifiers)) != len(identifiers):
             return "Workflow step ids must be unique."
         known = set(identifiers)
@@ -808,8 +861,8 @@ class WorkflowEngine:
         allow_active_workflow: bool = False,
         require_robot_ui: bool = True,
     ) -> Dict[str, Any]:
-        runtime_id = str(os.getenv("LIBOT_RUNTIME_ID") or self.settings.get("runtime", {}).get("id", "real")).lower()
-        checks: Dict[str, Any] = {"runtime_id": runtime_id}
+        execution_mode = str(os.getenv("LIBOT_EXECUTION_MODE") or self.settings.get("runtime", {}).get("id", "real")).lower()
+        checks: Dict[str, Any] = {"execution_mode": execution_mode}
         with self.lock:
             active_workflow = any(item.get("status") in {"accepted", "running"} for item in self.executions.values())
             if not allow_active_workflow and active_workflow:
@@ -827,7 +880,7 @@ class WorkflowEngine:
             return self._error(f"Nav2 preflight failed: {exc}", "PREFLIGHT_FAILED", checks=checks)
         checks["navigation"] = "ready"
 
-        if require_hardware and runtime_id == "real":
+        if require_hardware and execution_mode == "real":
             hardware = self.settings.get("hardware", {})
             scanner = hardware.get("scanner", {})
             scanner_device = str(scanner.get("device", "")).lower()
@@ -865,19 +918,42 @@ class WorkflowEngine:
         steps = request.get("steps")
         if not isinstance(steps, list):
             return self._error("start_workflow requires a steps array.")
+        job_id = str(request.get("job_id") or "").strip()
+        if not job_id:
+            return self._error("start_workflow requires job_id.", "INVALID_WORKFLOW")
+        if "initial_context" in request:
+            return self._error("initial_context is not supported; put workflow data in step params.", "INVALID_WORKFLOW")
+        workflow_type = str(request.get("workflow_type") or "").upper()
+        guidance = workflow_type in {"SEARCH_AND_GUIDE_TO_BOOK", "SEARCH_AND_GUIDE_TO_FACILITY"}
+        if guidance:
+            if any(
+                    not isinstance(step, dict) or not isinstance(step.get("sequence"), str)
+                    or not step["sequence"].strip() or "id" in step for step in steps):
+                return self._error("Guidance requires job_id and sequence-based steps without id.", "INVALID_WORKFLOW")
+        steps = copy.deepcopy(steps)
+        for step in steps:
+            if isinstance(step, dict) and "sequence" in step:
+                step.setdefault("id", str(step["sequence"]))
+                step.setdefault("name", str(step["sequence"]))
         validation_error = self._validate_steps(steps)
         if validation_error:
             return self._error(validation_error, "INVALID_WORKFLOW")
-        initial_context = request.get("initial_context", {})
-        if not isinstance(initial_context, dict):
-            return self._error("initial_context must be an object.")
-        workflow_type = str(
-            request.get("workflow_type") or initial_context.get("workflow_type") or ""
-        ).upper()
-        runtime_id = str(request.get("runtime_id", "")).lower()
-        if allow_safe_queue and runtime_id != "real":
+        execution_mode = str(request.get("execution_mode") or getattr(self.mqtt_transport, "execution_mode", "")
+                             or os.getenv("LIBOT_EXECUTION_MODE") or self.settings.get("runtime", {}).get("id", "real")).lower()
+        runtime_context = {
+            "backend_base_url": str(os.getenv("LIBOT_BACKEND_URL") or request.get("backend_base_url") or ""),
+            "execution_mode": execution_mode,
+        }
+        # Preserve charging behavior for workflows using the current step contract.
+        if not workflow_type and any(str(step.get("type", "")).upper() == "NOTIFY"
+                                     and "điểm sạc" in str((step.get("params") or {}).get("content", "")).lower()
+                                     for step in steps if isinstance(step, dict)):
+            workflow_type = "ROBOT_RETURN_AND_CHARGING"
+        pose = getattr(self.runtime_gateway, "pose", None)
+        if isinstance(pose, dict) and "x" in pose and "y" in pose:
+            runtime_context["current_pose"] = {"x": pose["x"], "y": pose["y"], "theta": pose.get("theta", pose.get("yaw", 0.0))}
+        if allow_safe_queue and execution_mode != "real":
             return self._error("Automatic charging is available only for the real runtime.")
-        execution_id = str(request.get("execution_id") or uuid.uuid4())
 
         queued = False
         with self.lock:
@@ -892,35 +968,34 @@ class WorkflowEngine:
             if active and allow_safe_queue:
                 active_id, active_execution = active
                 if active_execution.get("is_auto_charge"):
-                    return {"status": "accepted", "execution_id": active_id, "task_id": active_execution.get("task_id"), "already_charging": True}
+                    return {"status": "accepted", "job_id": active_id, "already_charging": True}
                 if self._queued_auto_charge is not None:
                     return self._error("A low-battery charging workflow is already queued.")
                 self._queued_auto_charge = dict(request)
                 active_execution["low_battery_preempt_requested"] = True
                 self.context.set("low_battery_preempt_requested", True)
-                self.executions[execution_id] = {
+                self.executions[job_id] = {
                     "status": "queued",
-                    "task_id": request.get("task_id"),
-                    "job_id": request.get("job_id", request.get("task_id")),
-                    "runtime_id": runtime_id,
+                    "job_id": job_id,
+                    "execution_mode": execution_mode,
                     "is_auto_charge": True,
                 }
                 queued = True
             elif active:
                 return self._error("The robot is already running another workflow.")
             else:
-                current = self.executions.get(execution_id)
+                current = self.executions.get(job_id)
                 if current and current.get("status") in {"accepted", "running"}:
-                    return self._error(f"Execution {execution_id} is already running.")
+                    return self._error(f"Execution {job_id} is already running.")
                 self.context = RobotContext()
-                self.context.update_variables(initial_context)
-                self.executions[execution_id] = {
+                self.context.update_variables(runtime_context)
+                self.context.set("job_id", job_id)
+                self.executions[job_id] = {
                     "status": "accepted",
-                    "task_id": request.get("task_id"),
-                    "job_id": request.get("job_id", request.get("task_id")),
-                    "runtime_id": request.get("runtime_id", self.context.get("runtime_id")),
+                    "job_id": job_id,
+                    "execution_mode": request.get("execution_mode", self.context.get("execution_mode")),
                     "workflow_type": workflow_type,
-                    "assigned_book_id": initial_context.get("book_id"),
+                    "assigned_book_id": None,
                     "current_step": None,
                     "current_step_name": None,
                     "current_step_type": None,
@@ -930,17 +1005,17 @@ class WorkflowEngine:
                 }
 
         if queued:
-            self._publish_execution(execution_id, "QUEUED", result={"message": "Waiting for the current safe step to finish.", "preemptedExecutionId": active[0]})
-            return {"status": "accepted", "execution_id": execution_id, "task_id": request.get("task_id"), "queued": True}
+            self._publish_execution(job_id, "QUEUED", result={"message": "Waiting for the current safe step to finish.", "preemptedJobId": active[0]})
+            return {"status": "accepted", "job_id": job_id, "queued": True}
 
         thread = threading.Thread(
             target=self._run_execution,
-            args=(execution_id, steps, request.get("task_id")),
+            args=(job_id, steps),
             daemon=True,
         )
-        self._publish_execution(execution_id, "ACCEPTED")
+        self._publish_execution(job_id, "ACCEPTED")
         thread.start()
-        return {"status": "accepted", "execution_id": execution_id, "task_id": request.get("task_id")}
+        return {"status": "accepted", "job_id": job_id}
 
     def handle_request(self, request: Any) -> Dict[str, Any]:
         if isinstance(request, list):
@@ -967,9 +1042,9 @@ class WorkflowEngine:
             )
 
         if command == "cancel_workflow":
-            execution_id = str(request.get("execution_id", ""))
+            job_id = str(request.get("job_id") or "")
             with self.lock:
-                execution = self.executions.get(execution_id)
+                execution = self.executions.get(job_id)
                 if execution is None:
                     return self._error("Workflow execution was not found.")
                 if execution.get("status") not in {"accepted", "running"}:
@@ -982,8 +1057,8 @@ class WorkflowEngine:
                 active_navigation.stop()
             if self.runtime_gateway is not None:
                 self.runtime_gateway.cancel_active_navigation()
-            self._publish_execution(execution_id, "CANCELLED")
-            return {"status": "accepted", "execution_id": execution_id}
+            self._publish_execution(job_id, "CANCELLED")
+            return {"status": "accepted", "job_id": job_id}
 
         if command == "run_workflow":
             steps = request.get("steps")
@@ -996,7 +1071,7 @@ class WorkflowEngine:
             return self.run_steps(
                 steps,
                 fail_fast=bool(request.get("fail_fast", True)),
-                task_id=request.get("task_id"),
+                job_id=request.get("job_id"),
             )
         if command == "start_workflow":
             return self._start_workflow(request)
@@ -1049,15 +1124,15 @@ class WorkflowEngine:
             return self._submit_event(
                 str(event_type).upper(),
                 request.get("data", request.get("value")),
-                str(request.get("execution_id") or ""),
+                str(request.get("job_id") or ""),
             )
 
         if command == "get_execution":
-            execution_id = str(request.get("execution_id", ""))
+            job_id = str(request.get("job_id") or "")
             with self.lock:
-                execution = self.executions.get(execution_id)
+                execution = self.executions.get(job_id)
                 if execution is None:
-                    return self._error(f"Execution {execution_id or '<missing>'} was not found.")
+                    return self._error(f"Execution {job_id or '<missing>'} was not found.")
                 execution_snapshot = dict(execution)
                 execution_snapshot["currentStep"] = execution_snapshot.pop("current_step", None)
                 execution_snapshot["currentStepName"] = execution_snapshot.pop("current_step_name", None)
@@ -1066,7 +1141,7 @@ class WorkflowEngine:
                 execution_snapshot["allowedValues"] = execution_snapshot.pop("allowed_values", [])
                 execution_snapshot["expectedBookId"] = execution_snapshot.pop("assigned_book_id", None)
                 execution_snapshot.pop("result_variable", None)
-            return {"status": "ok", "execution_id": execution_id, "execution": execution_snapshot}
+            return {"status": "ok", "job_id": job_id, "execution": execution_snapshot}
 
         if command == "supported_step_types":
             return {
@@ -1076,16 +1151,16 @@ class WorkflowEngine:
 
         return self._error(f"Unsupported command: {command or '<missing>'}")
 
-    def _submit_event(self, event_type: str, data: Any, requested_execution_id: str = "") -> Dict[str, Any]:
+    def _submit_event(self, event_type: str, data: Any, requested_job_id: str = "") -> Dict[str, Any]:
         with self.lock:
-            if requested_execution_id:
-                candidate = self.executions.get(requested_execution_id)
-                active = (requested_execution_id, candidate) if candidate and candidate.get("status") in {"accepted", "running"} else None
+            if requested_job_id:
+                candidate = self.executions.get(requested_job_id)
+                active = (requested_job_id, candidate) if candidate and candidate.get("status") in {"accepted", "running"} else None
             else:
                 active = next(
                     (
-                        (execution_id, execution)
-                        for execution_id, execution in self.executions.items()
+                        (job_id, execution)
+                        for job_id, execution in self.executions.items()
                         if execution.get("status") in {"accepted", "running"}
                     ),
                     None,
@@ -1096,7 +1171,7 @@ class WorkflowEngine:
                     "NO_ACTIVE_EXECUTION",
                 )
 
-            execution_id, execution = active
+            job_id, execution = active
             expected_event_type = execution.get("expected_event_type")
             if not expected_event_type or event_type != expected_event_type:
                 return self._error(
@@ -1107,10 +1182,10 @@ class WorkflowEngine:
                 )
 
             selected = self._event_value(data, execution.get("result_variable"))
-            runtime_id = str(execution.get("runtime_id") or self.context.get("runtime_id") or "").lower()
+            execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "").lower()
             if event_type == "BOOK_SELECTED":
                 expected_book_id = self.context.get("book_id")
-                if runtime_id == "sim":
+                if execution_mode == "sim":
                     if expected_book_id and str(selected) != str(expected_book_id):
                         self.context.set("book_item_id", None)
                     self.context.set("book_id", selected)
@@ -1140,7 +1215,7 @@ class WorkflowEngine:
             self.context.push_event(event_type, data)
             return {
                 "status": "accepted",
-                "execution_id": execution_id,
+                "job_id": job_id,
                 "current_step": execution.get("current_step"),
                 "event_type": event_type,
             }
@@ -1209,7 +1284,7 @@ class WorkflowEngine:
         hardware = self.settings.get("hardware", {})
 
         if (enriched.get("_inventory_shelf_scan")
-                or enriched.get("movement_mode") == "SHELF_SCAN"
+                or enriched.get("movement_mode") == "MOVE_ALONG_SHELF"
                 or (step_type == "SCAN" and (
                     str(enriched.get("operation", "")).upper() == "SWEEP_AND_SCAN_SHELF"
                     or bool(enriched.get("sweep_shelf"))
@@ -1221,15 +1296,18 @@ class WorkflowEngine:
 
         if step_type == "SCAN":
             scanner = hardware.get("scanner", {})
-            runtime_id = str(self.context.get("runtime_id") or os.getenv("LIBOT_RUNTIME_ID")
-                             or self.settings.get("runtime", {}).get("id", "real")).lower()
-            if runtime_id == "real" and str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
+            if (self.context.metadata.get("inventory_local_scope") or isinstance(self.context.get("selected_shelf"), dict)) and not enriched.get("_inventory_shelf_scan"):
+                enriched.setdefault("timeout_sec", 120)
+            execution_mode = str(self.context.get("execution_mode") or "real").lower()
+            enriched["_execution_mode"] = execution_mode
+            if execution_mode == "real" and str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
                 enriched["device"] = scanner.get("device", enriched.get("device", enriched.get("sensor", "camera")))
-            elif runtime_id == "sim":
+            elif execution_mode == "sim":
                 enriched["device"] = "simulation"
             else:
                 enriched.setdefault("device", scanner.get("device", enriched.get("sensor", "camera")))
             enriched.setdefault("timeout_sec", scanner.get("timeout_sec", 5))
+            enriched.setdefault("vision_mode", scanner.get("vision_mode", "local"))
             if enriched.get("_inventory_shelf_scan"):
                 enriched["_inventory_visual_detector"] = {
                     "device": scanner.get("device"),
@@ -1264,6 +1342,7 @@ class WorkflowEngine:
             enriched["speaker"] = hardware.get("speaker", {})
 
         if step_type == "PROCESS_DATA":
+            enriched["_execution_mode"] = str(self.context.get("execution_mode") or "real").lower()
             backend = self.settings.get("backend", {})
             if backend.get("base_url"):
                 enriched.setdefault("backend_base_url", backend["base_url"])

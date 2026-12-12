@@ -21,8 +21,8 @@ def load_settings() -> dict:
 def main() -> None:
     settings = load_settings()
 
-    runtime_id = str(os.getenv("LIBOT_RUNTIME_ID") or settings.get("runtime", {}).get("id", "real")).lower()
-    mqtt_transport = RobotMqttTransport(settings, runtime_id)
+    execution_mode = str(os.getenv("LIBOT_EXECUTION_MODE") or settings.get("runtime", {}).get("id", "real")).lower()
+    mqtt_transport = RobotMqttTransport(settings, execution_mode)
 
     runtime_gateway = RobotRuntimeGateway(settings, mqtt_transport=mqtt_transport)
     workflow = WorkflowEngine(settings, runtime_gateway, mqtt_transport=mqtt_transport)

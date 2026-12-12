@@ -36,12 +36,18 @@ class ShelfVisionTests(unittest.TestCase):
         tiers = detect_shelf_tiers(img)
         self.assertEqual(tiers["divider_source"], "red_bar")
         self.assertTrue(132 <= tiers["divider_y"] <= 155)
+        self.assertTrue(tiers["coverage_complete"])
 
         res = analyze_shelf_frame(img, include_missing_qr=True)
         self.assertEqual(res["summary"]["tier_2_count"], 2)
         self.assertEqual(res["summary"]["tier_1_count"], 1)
         self.assertGreaterEqual(res["summary"]["tilted_count"], 1)
         self.assertEqual(res["summary"]["missing_qr_count"], 3)
+
+    def test_frame_without_top_boundary_does_not_confirm_both_levels(self) -> None:
+        img = self._make_synthetic_shelf()
+        img[20:32, 30:370] = 75
+        self.assertFalse(detect_shelf_tiers(img)["coverage_complete"])
 
 
 if __name__ == "__main__":

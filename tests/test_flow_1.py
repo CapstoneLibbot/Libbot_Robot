@@ -1,6 +1,7 @@
 import sys
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -66,9 +67,7 @@ class FlowOneEngineTests(unittest.TestCase):
     def test_start_workflow_is_asynchronous_and_queryable(self):
         response = self.engine.handle_request({
             "command": "start_workflow",
-            "execution_id": "flow-1",
-            "task_id": "task-1",
-            "initial_context": {"query": "robotics"},
+            "job_id": "flow-1",
             "steps": [
                 {
                     "id": "S190",
@@ -86,7 +85,7 @@ class FlowOneEngineTests(unittest.TestCase):
         deadline = time.monotonic() + 1
         execution = None
         while time.monotonic() < deadline:
-            execution = self.engine.handle_request({"command": "get_execution", "execution_id": "flow-1"})
+            execution = self.engine.handle_request({"command": "get_execution", "job_id": "flow-1"})
             if execution["execution"]["status"] == "completed":
                 break
             time.sleep(0.01)
@@ -101,9 +100,7 @@ class FlowOneEngineTests(unittest.TestCase):
     def test_book_selected_event_is_routed_to_execution_and_assigned_book(self):
         response = self.engine.handle_request({
             "command": "start_workflow",
-            "execution_id": "book-flow-1",
-            "task_id": "book-task-1",
-            "initial_context": {"book_id": "book-123"},
+            "job_id": "book-flow-1",
             "steps": [{
                 "id": "S30",
                 "name": "S30",
@@ -116,16 +113,18 @@ class FlowOneEngineTests(unittest.TestCase):
         })
         self.assertEqual("accepted", response["status"])
 
+        self.engine.context.set("book_id", "book-123")
+
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
-            execution = self.engine.handle_request({"command": "get_execution", "execution_id": "book-flow-1"})
+            execution = self.engine.handle_request({"command": "get_execution", "job_id": "book-flow-1"})
             if execution["execution"].get("expectedEventType") == "BOOK_SELECTED":
                 break
             time.sleep(0.01)
 
         wrong_execution = self.engine.handle_request({
             "command": "submit_event",
-            "execution_id": "another-flow",
+            "job_id": "another-flow",
             "event_type": "BOOK_SELECTED",
             "data": {"selected_book_id": "book-123"},
         })
@@ -133,7 +132,7 @@ class FlowOneEngineTests(unittest.TestCase):
 
         wrong_book = self.engine.handle_request({
             "command": "submit_event",
-            "execution_id": "book-flow-1",
+            "job_id": "book-flow-1",
             "event_type": "BOOK_SELECTED",
             "data": {"selected_book_id": "book-456"},
         })
@@ -141,7 +140,7 @@ class FlowOneEngineTests(unittest.TestCase):
 
         selected = self.engine.handle_request({
             "command": "submit_event",
-            "execution_id": "book-flow-1",
+            "job_id": "book-flow-1",
             "event_type": "BOOK_SELECTED",
             "data": {"selected_book_id": "book-123"},
         })
@@ -150,7 +149,7 @@ class FlowOneEngineTests(unittest.TestCase):
     def test_end_step_is_supported(self):
         response = self.engine.handle_request({
             "command": "run_step",
-            "step": {"type": "END", "name": "END", "result_status": "SUCCEEDED", "output": {"task": "${task_id}"}},
+            "step": {"type": "END", "name": "END", "result_status": "SUCCEEDED", "output": {"task": "${job_id}"}},
         })
         self.assertEqual("SUCCEEDED", response["result"]["workflow_status"])
 
@@ -170,6 +169,66 @@ class FlowOneEngineTests(unittest.TestCase):
         self.assertEqual("error", result["status"])
         self.assertEqual(["S10", "S210"], [item["step"] for item in result["results"]])
         self.assertEqual("FAILED", result["results"][-1]["result"]["workflow_status"])
+
+    def test_guidance_wire_document_sequence_only_steps(self):
+        self.engine.context.set("execution_mode", "sim")
+        steps = [
+            {
+                "sequence": "1",
+                "type": "MOVE",
+                "params": {"target": {"x": 1.5, "y": 2.0, "theta": 0}},
+                "output_mapping": {"move_status": "move_status", "final_pose": "current_pose"},
+                "transitions": {"on_success": "2", "on_error": "4"},
+                "policy": {},
+            },
+            {
+                "sequence": "2",
+                "type": "NOTIFY",
+                "params": {"channel": "SPEAKER_TTS", "content": "Đã đến vị trí sách cần tìm."},
+                "output_mapping": {},
+                "transitions": {"on_success": "3", "on_error": "4"},
+                "policy": {},
+            },
+            {
+                "sequence": "3",
+                "type": "END",
+                "params": {"result_status": "SUCCEEDED", "message": "Đã dẫn đến vị trí sách."},
+                "output_mapping": {},
+                "transitions": {},
+                "policy": {},
+            },
+            {
+                "sequence": "4",
+                "type": "END",
+                "params": {"result_status": "FAILED", "message": "Không hoàn thành dẫn đường đến sách."},
+                "output_mapping": {},
+                "transitions": {},
+                "policy": {},
+            },
+        ]
+        with patch(
+            "steps.move.NavigationController.navigate",
+            return_value={
+                "move_status": "COMPLETED",
+                "final_pose": {"x": 1.5, "y": 2.0, "theta": 0.0},
+                "nav2_result_code": "SUCCEEDED",
+                "duration_ms": 1,
+            },
+        ):
+            result = self.engine.run_steps(steps)
+        self.assertEqual("ok", result["status"])
+        self.assertEqual(["1", "2", "3"], [item["step_id"] for item in result["results"]])
+        self.assertEqual("SUCCEEDED", result["results"][-1]["result"]["workflow_status"])
+        self.assertEqual("COMPLETED", self.engine.context.get("move_status"))
+        self.assertEqual({"x": 1.5, "y": 2.0, "theta": 0.0}, self.engine.context.get("current_pose"))
+
+        # Error branch should transition from sequence "1" to sequence "4".
+        failing_steps = [dict(step) for step in steps]
+        failing_steps[0] = {**steps[0], "params": {"target": {"x": "invalid"}}}
+        failed = self.engine.run_steps(failing_steps)
+        self.assertEqual("error", failed["status"])
+        self.assertEqual(["1", "4"], [item["step_id"] for item in failed["results"]])
+        self.assertEqual("FAILED", failed["results"][-1]["result"]["workflow_status"])
 
 
 if __name__ == "__main__":

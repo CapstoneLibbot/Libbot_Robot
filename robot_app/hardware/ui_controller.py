@@ -37,9 +37,9 @@ class UIController:
             return {"status": "error", "message": f"Touchscreen display unavailable: {exc}"}
 
     def show_screen(self, screen: str, data: Any = None, event_type: Optional[str] = None) -> None:
-        runtime_id = os.getenv("LIBOT_RUNTIME_ID", "real").lower()
+        execution_mode = os.getenv("LIBOT_EXECUTION_MODE", "real").lower()
         driver = str(self.settings.get("driver", "tkinter")).lower()
-        if not self.settings.get("enabled", True) or runtime_id == "sim" or driver != "tkinter":
+        if not self.settings.get("enabled", True) or execution_mode == "sim" or driver != "tkinter":
             print(f"UI[{screen}]: {data if data is not None else ''}", flush=True)
             return
         if not os.getenv("DISPLAY") and os.name != "nt":
