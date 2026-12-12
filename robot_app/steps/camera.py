@@ -133,6 +133,9 @@ class CaptureImageStep(BaseStep):
             or os.getenv("LIBOT_BACKEND_URL", "")
         ).strip()
         job_id = str(context.get("job_id") or "").strip()
+        endpoint = context.get("selected_endpoint")
+        if isinstance(endpoint, dict) and (not base_url or not job_id):
+            upload_info = {"upload_status": "FAILED", "upload_error": "Patrol image upload requires backend and job identifiers."}
         if base_url and job_id:
             try:
                 from hardware.patrol_evidence import PatrolEvidenceUploader
@@ -146,17 +149,31 @@ class CaptureImageStep(BaseStep):
                 )
                 evidence_id = str(uuid.uuid4())
                 pose = context.get("current_pose")
+                endpoint = endpoint if isinstance(endpoint, dict) else {}
                 upload_info = uploader.upload_and_record(
                     evidence_id=evidence_id,
-                    evidence_type="CUSTOM_CAPTURE",
+                    evidence_type="ENDPOINT_CAPTURE",
                     path_id=None,
                     image=jpeg,
                     observed_at_utc=captured_at,
+                    endpoint_id=endpoint.get("endpoint_id"),
+                    endpoint_name=endpoint.get("name"),
                     robot_pose=pose if isinstance(pose, dict) else None,
                     notify_librarian=False,
                 )
             except Exception as exc:
                 upload_info = {"upload_status": "FAILED", "upload_error": str(exc)}
+
+        if upload_info.get("upload_status") == "FAILED":
+            return {
+                "status": "error",
+                "type": "CAPTURE_IMAGE",
+                "error": str(upload_info.get("upload_error") or "Unable to upload captured image."),
+                "file_path": str(target_path),
+                "bytes": len(jpeg),
+                "captured_at": captured_at,
+                **upload_info,
+            }
 
         return {
             "status": "captured",
