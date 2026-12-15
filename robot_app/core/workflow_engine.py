@@ -538,7 +538,7 @@ class WorkflowEngine:
         wait_event: threading.Event,
         workflow_result: Dict[str, Any],
     ) -> bool:
-        wait_event.wait(timeout=120.0)
+        wait_event.wait(timeout=60.0)
 
         with self.lock:
             task_received = wait_event.is_set()
@@ -556,7 +556,7 @@ class WorkflowEngine:
             "message": (
                 "A new task arrived; the robot will stay available for it."
                 if task_received
-                else "No new task arrived in 2 minutes; the robot will return to PARK."
+                else "No new task arrived in 1 minute; the robot will return to PARK."
             ),
         }
         return not task_received
