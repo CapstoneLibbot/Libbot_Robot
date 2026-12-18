@@ -22,21 +22,31 @@ class RobotMqttTransport:
 
     ROOT = "libot/v1"
 
-    def __init__(self, settings: Dict[str, Any], execution_mode: str):
+    def __init__(self, settings: Dict[str, Any], execution_mode: str, device_identity: Any = None):
         mqtt_settings = settings.get("mqtt", {}) if isinstance(settings.get("mqtt"), dict) else {}
+        self.device_identity = device_identity
+        self.robot_id: Optional[str] = getattr(device_identity, "robot_id", None) if device_identity is not None else None
         self.execution_mode = execution_mode.strip().lower()
-        if self.execution_mode not in {"real", "sim"}:
+        if not self.robot_id and self.execution_mode not in {"real", "sim"}:
             raise ValueError("MQTT runtime id must be 'real' or 'sim'.")
-        self.host = os.getenv("LIBOT_MQTT_HOST", str(mqtt_settings.get("host", "127.0.0.1")))
-        self.port = int(os.getenv("LIBOT_MQTT_PORT", mqtt_settings.get("port", 8883)))
-        self.username = os.getenv("LIBOT_MQTT_USERNAME", str(mqtt_settings.get("username", "")))
-        self.password = os.getenv("LIBOT_MQTT_PASSWORD", str(mqtt_settings.get("password", "")))
-        self.use_tls = self._bool_env("LIBOT_MQTT_TLS", mqtt_settings.get("use_tls", True))
+        if device_identity is not None:
+            self.host = str(device_identity.broker_host)
+            self.port = int(device_identity.broker_port)
+            self.username = str(device_identity.robot_id)
+            self.password = str(device_identity.mqtt_secret)
+            self.use_tls = bool(device_identity.broker_use_tls)
+        else:
+            self.host = os.getenv("LIBOT_MQTT_HOST", str(mqtt_settings.get("host", "127.0.0.1")))
+            self.port = int(os.getenv("LIBOT_MQTT_PORT", mqtt_settings.get("port", 8883)))
+            self.username = os.getenv("LIBOT_MQTT_USERNAME", str(mqtt_settings.get("username", "")))
+            self.password = os.getenv("LIBOT_MQTT_PASSWORD", str(mqtt_settings.get("password", "")))
+            self.use_tls = self._bool_env("LIBOT_MQTT_TLS", mqtt_settings.get("use_tls", True))
         self.ca_cert = os.getenv("LIBOT_MQTT_CA_CERT", str(mqtt_settings.get("ca_cert", "")))
         self.keepalive = int(mqtt_settings.get("keepalive_seconds", 30))
+        client_id = f"libot-{self.robot_id}" if self.robot_id else os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.execution_mode}")
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.execution_mode}"),
+            client_id=client_id,
             protocol=mqtt.MQTTv311,
             clean_session=True,
         )
@@ -231,7 +241,7 @@ class RobotMqttTransport:
     def _on_message(self, client: mqtt.Client, userdata: Any, message: mqtt.MQTTMessage) -> None:
         try:
             envelope = json.loads(message.payload.decode("utf-8"))
-            if envelope.get("execution_mode") != self.execution_mode:
+            if not self.robot_id and envelope.get("execution_mode") != self.execution_mode:
                 return
             if message.topic == self._topic("backend/rpc-reply"):
                 correlation_id = str(envelope.get("correlationId") or "")
@@ -260,13 +270,26 @@ class RobotMqttTransport:
             self._inflight_commands.add(correlation_id)
 
         try:
+            ttl_seconds = envelope.get("ttl_seconds")
             expires = envelope.get("expiresAtUtc")
-            if expires and datetime.fromisoformat(str(expires).replace("Z", "+00:00")) < datetime.now(timezone.utc):
+            is_expired = False
+            if ttl_seconds is not None:
+                try:
+                    is_expired = float(ttl_seconds) <= 0
+                except (TypeError, ValueError):
+                    is_expired = False
+            elif expires:
+                is_expired = datetime.fromisoformat(str(expires).replace("Z", "+00:00")) < datetime.now(timezone.utc)
+
+            if is_expired:
                 result: Any = {"status": "error", "message": "Command expired before execution."}
             elif self._command_handler is None:
                 result = {"status": "error", "message": "No robot command handler is configured."}
             else:
-                result = self._command_handler(envelope.get("payload"))
+                payload = envelope.get("payload")
+                if envelope.get("command") and isinstance(payload, dict) and "command" not in payload:
+                    payload = {**payload, "command": envelope.get("command")}
+                result = self._command_handler(payload)
             succeeded = isinstance(result, dict) and str(result.get("status", "")).lower() in {"ok", "accepted"}
             reply = {
                 "messageId": uuid.uuid4().hex,
@@ -320,6 +343,8 @@ class RobotMqttTransport:
         )
 
     def _topic(self, suffix: str) -> str:
+        if self.robot_id:
+            return f"{self.ROOT}/robots/{self.robot_id}/{suffix}"
         return f"{self.ROOT}/{self.execution_mode}/{suffix}"
 
     @staticmethod
