@@ -91,7 +91,7 @@ def main() -> None:
 
             runtime_settings = {**settings, "runtime": {**settings.get("runtime", {}), "backend_url": identity.api_base_url}}
 
-            mqtt_transport = RobotMqttTransport(runtime_settings, "real", device_identity=identity)
+            mqtt_transport = RobotMqttTransport(runtime_settings, device_identity=identity)
             runtime_gateway = RobotRuntimeGateway(runtime_settings, mqtt_transport=mqtt_transport)
             runtime_gateway.device_identity = identity
             workflow = WorkflowEngine(runtime_settings, runtime_gateway, mqtt_transport=mqtt_transport)

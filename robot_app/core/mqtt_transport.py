@@ -22,28 +22,21 @@ class RobotMqttTransport:
 
     ROOT = "libot/v1"
 
-    def __init__(self, settings: Dict[str, Any], execution_mode: str, device_identity: Any = None):
+    def __init__(self, settings: Dict[str, Any], execution_mode: str = "", device_identity: Any = None):
         mqtt_settings = settings.get("mqtt", {}) if isinstance(settings.get("mqtt"), dict) else {}
         self.device_identity = device_identity
         self.robot_id: Optional[str] = getattr(device_identity, "robot_id", None) if device_identity is not None else None
-        self.execution_mode = execution_mode.strip().lower()
-        if not self.robot_id and self.execution_mode not in {"real", "sim"}:
-            raise ValueError("MQTT runtime id must be 'real' or 'sim'.")
-        if device_identity is not None:
-            self.host = str(device_identity.broker_host)
-            self.port = int(device_identity.broker_port)
-            self.username = str(device_identity.robot_id)
-            self.password = str(device_identity.mqtt_secret)
-            self.use_tls = bool(device_identity.broker_use_tls)
-        else:
-            self.host = os.getenv("LIBOT_MQTT_HOST", str(mqtt_settings.get("host", "127.0.0.1")))
-            self.port = int(os.getenv("LIBOT_MQTT_PORT", mqtt_settings.get("port", 8883)))
-            self.username = os.getenv("LIBOT_MQTT_USERNAME", str(mqtt_settings.get("username", "")))
-            self.password = os.getenv("LIBOT_MQTT_PASSWORD", str(mqtt_settings.get("password", "")))
-            self.use_tls = self._bool_env("LIBOT_MQTT_TLS", mqtt_settings.get("use_tls", True))
+        if not self.robot_id:
+            raise ValueError("RobotMqttTransport requires device_identity with a valid robot_id.")
+        self.execution_mode = self.robot_id
+        self.host = str(device_identity.broker_host)
+        self.port = int(device_identity.broker_port)
+        self.username = str(device_identity.robot_id)
+        self.password = str(device_identity.mqtt_secret)
+        self.use_tls = bool(device_identity.broker_use_tls)
         self.ca_cert = os.getenv("LIBOT_MQTT_CA_CERT", str(mqtt_settings.get("ca_cert", "")))
         self.keepalive = int(mqtt_settings.get("keepalive_seconds", 30))
-        client_id = f"libot-{self.robot_id}" if self.robot_id else os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.execution_mode}")
+        client_id = f"libot-{self.robot_id}"
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             client_id=client_id,
@@ -88,7 +81,7 @@ class RobotMqttTransport:
         self._started = False
         try:
             if self._client.is_connected():
-                self.publish_json(self._topic("robot/status"), {"status": "offline", "execution_mode": self.execution_mode}, qos=1, retain=True)
+                self.publish_json(self._topic("robot/status"), {"status": "offline"}, qos=1, retain=True)
                 self._client.disconnect()
         finally:
             self._client.loop_stop()
@@ -101,11 +94,6 @@ class RobotMqttTransport:
 
     def publish_map(self, occupancy_grid: Dict[str, Any]) -> None:
         self.publish_json(self._topic("robot/map"), self._envelope("map", occupancy_grid), qos=1)
-
-    def publish_camera_frame(self, jpeg_bytes: bytes) -> None:
-        if not self._ready.is_set() or not jpeg_bytes:
-            return
-        self._client.publish(self._topic("robot/camera"), jpeg_bytes, qos=0, retain=False)
 
     def request_operation(self, operation: str, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
         return self._request(operation, payload, timeout, "robot/rpc-request")
@@ -319,7 +307,7 @@ class RobotMqttTransport:
     def _envelope(self, operation: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "messageId": uuid.uuid4().hex,
-            "execution_mode": self.execution_mode,
+            "robot_id": self.robot_id,
             "operation": operation,
             "sentAtUtc": datetime.now(timezone.utc).isoformat(),
             "payload": payload,
@@ -327,7 +315,7 @@ class RobotMqttTransport:
 
     def _status_payload(self, status: str) -> str:
         return json.dumps(
-            {"status": status, "execution_mode": self.execution_mode},
+            {"status": status},
             separators=(",", ":"),
             ensure_ascii=False,
         )
