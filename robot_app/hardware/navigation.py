@@ -13,11 +13,6 @@ class NavigationController:
 
     def __init__(self, settings: Optional[Dict[str, Any]] = None):
         self.settings = settings or {}
-        self.execution_mode = os.getenv(
-            "LIBOT_EXECUTION_MODE",
-            str(self.settings.get("execution_mode", "real")),
-        ).strip().lower()
-        self.use_sim_time = self.execution_mode == "sim"
         self.action_name = self.settings.get(
             "action_name",
             "/navigate_to_pose",
@@ -86,17 +81,9 @@ class NavigationController:
             node = rclpy.create_node(
                 f"libot_navigation_{uuid.uuid4().hex[:8]}",
                 parameter_overrides=[
-                    Parameter("use_sim_time", value=self.use_sim_time)
+                    Parameter("use_sim_time", value=False)
                 ],
             )
-
-            if self.use_sim_time and not self._wait_for_sim_clock(node, rclpy):
-                return self._result(
-                    "FAILED",
-                    "SIM_CLOCK_UNAVAILABLE",
-                    started_at,
-                    "No nonzero ROS simulated time was received on /clock within 10 seconds.",
-                )
 
             action_client = ActionClient(
                 node,
@@ -258,15 +245,6 @@ class NavigationController:
                 self._goal_handle = None
             if node is not None:
                 node.destroy_node()
-
-    @staticmethod
-    def _wait_for_sim_clock(node: Any, rclpy: Any, timeout_sec: float = 10.0) -> bool:
-        deadline = time.monotonic() + timeout_sec
-        while rclpy.ok() and time.monotonic() < deadline:
-            if node.get_clock().now().nanoseconds > 0:
-                return True
-            rclpy.spin_once(node, timeout_sec=min(0.1, deadline - time.monotonic()))
-        return node.get_clock().now().nanoseconds > 0
 
     def stop(self) -> bool:
         with self._goal_lock:

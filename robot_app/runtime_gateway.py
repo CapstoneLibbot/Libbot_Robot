@@ -90,18 +90,24 @@ class RobotRuntimeGateway:
     def __init__(self, settings: Optional[Dict[str, Any]] = None, mqtt_transport: Any = None):
         config = settings or {}
         runtime = config.get("runtime", {})
-        self.execution_mode = str(
-            os.getenv("LIBOT_EXECUTION_MODE", runtime.get("id", "real"))
-        ).strip().lower()
-        self.use_sim_time = self.execution_mode == "sim"
-        self.simulation_world = str(os.getenv("LIBOT_SIM_WORLD", "library")).strip()
-        self.simulation_speed = 1
+        self.execution_mode = "real"
         self.backend_url = os.getenv(
             "LIBOT_BACKEND_URL",
             runtime.get("backend_url", "http://127.0.0.1:5205"),
         ).rstrip("/")
         self.mqtt_transport = mqtt_transport
-        self.maps_dir = Path(os.getenv("LIBOT_MAPS_DIR", "/ros2_ws/maps")).resolve()
+        self.device_identity: Any = None
+        self.max_linear_speed: float = 0.5
+        self.max_angular_speed: float = 1.0
+        self.book_detect_conf_threshold: float = 0.50
+        self.shelf_clearance_m: float = 0.40
+        self._active_map_endpoints: list[Dict[str, Any]] = []
+        self._active_map_checksum: Optional[str] = None
+        self._active_zones_checksum: Optional[str] = None
+        self._camera_ffmpeg_process: Optional[subprocess.Popen[Any]] = None
+        self.var_dir = Path(os.getenv("LIBOT_VAR_DIR", "/var/lib/libot")).resolve()
+        self.maps_dir = Path(os.getenv("LIBOT_MAPS_DIR", str(self.var_dir / "maps"))).resolve()
+        self.last_pose_path = self.var_dir / "last_pose.json"
         self.telemetry_hz = max(1.0, min(float(runtime.get("telemetry_hz", 5.0)), 10.0))
         self.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
         self.twist = {"linearX": 0.0, "linearY": 0.0, "angularZ": 0.0}
@@ -230,9 +236,9 @@ class RobotRuntimeGateway:
         if not rclpy.ok():
             rclpy.init(args=None)
         self._node = rclpy.create_node(
-            f"libot_runtime_gateway_{self.execution_mode}",
+            "libot_runtime_gateway",
             parameter_overrides=[
-                Parameter("use_sim_time", value=self.use_sim_time)
+                Parameter("use_sim_time", value=False)
             ],
         )
         self._initial_pose_pub = self._node.create_publisher(
@@ -310,8 +316,7 @@ class RobotRuntimeGateway:
         threading.Thread(target=self._executor.spin, daemon=True).start()
         threading.Thread(target=self._telemetry_loop, daemon=True).start()
         threading.Thread(target=self._map_retry_loop, daemon=True).start()
-        if self.execution_mode == "real":
-            threading.Thread(target=self._auto_navigation_loop, daemon=True).start()
+        threading.Thread(target=self._auto_navigation_loop, daemon=True).start()
 
     def stop(self) -> None:
         self._running = False
@@ -399,14 +404,8 @@ class RobotRuntimeGateway:
         if not isinstance(payload, dict):
             return None
         command = str(payload.get("command", "")).lower()
-        if command == "get_simulation_speed":
-            if not self.use_sim_time:
-                return self._failure("Simulation speed is available only for the SIM runtime.")
-            return {"status": "ok", "multiplier": self.simulation_speed}
         if command == "inspect_shelf":
             return self._inspect_shelf(with_overlay=bool(payload.get("with_overlay", True)))
-        if command == "set_simulation_speed":
-            return self._set_simulation_speed(payload)
         if command == "set_initial_pose":
             return self._set_initial_pose(payload.get("pose") or {})
         if command == "start_navigation":
@@ -465,6 +464,10 @@ class RobotRuntimeGateway:
             # that worker from starting Nav2 while SLAM is active.
             self._navigation_bootstrap_complete = True
             return self._start_mapping()
+        if command == "finish_mapping":
+            return self._finish_mapping(str(payload.get("map_id", "")).strip())
+        if command == "activate_map":
+            return self._activate_map(payload)
         if command == "start_autonomous_mapping":
             self._navigation_bootstrap_complete = True
             return self._start_autonomous_mapping()
@@ -553,81 +556,59 @@ class RobotRuntimeGateway:
             return self._failure(f"Shelf inspection failed: {exc}")
 
     def _start_camera_stream(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        if self.mqtt_transport is None:
-            return self._failure("MQTT transport is not configured.")
-        fps = max(1, min(int(payload.get("fps", 10)), 15))
-        stop_ev = getattr(self, "_camera_stream_stop", None)
-        if stop_ev is not None and not stop_ev.is_set():
-            return {"status": "accepted", "streaming": True}
-        self._camera_stream_stop = threading.Event()
-        threading.Thread(
-            target=self._camera_stream_worker,
-            args=(self._camera_stream_stop, fps),
-            daemon=True,
-        ).start()
-        return {"status": "accepted", "streaming": True, "fps": fps}
+        capabilities = getattr(self, "capabilities", None) or {}
+        if capabilities.get("has_camera") is False:
+            return self._failure("Camera is disabled by robot model capabilities.")
+
+        if self._camera_ffmpeg_process is not None and self._camera_ffmpeg_process.poll() is None:
+            return {"status": "accepted", "streaming": True, "protocol": "webrtc_mediamtx"}
+
+        identity = self.device_identity
+        robot_id = getattr(identity, "robot_id", None) or getattr(self.mqtt_transport, "robot_id", None)
+        mqtt_secret = getattr(identity, "mqtt_secret", "") or ""
+        if not robot_id:
+            return self._failure("Robot identity is required for MediaMTX streaming.")
+
+        mediamtx_host = os.getenv("LIBOT_MEDIAMTX_HOST", "").strip()
+        if not mediamtx_host:
+            from urllib.parse import urlparse
+            mediamtx_host = urlparse(self.backend_url).hostname or "127.0.0.1"
+        mediamtx_port = int(os.getenv("LIBOT_MEDIAMTX_RTSP_PORT", "8554"))
+        rtsp_url = f"rtsp://{robot_id}:{mqtt_secret}@{mediamtx_host}:{mediamtx_port}/robots/{robot_id}"
+
+        fps = max(10, min(int(payload.get("fps", 24)), 30))
+        snapshot_port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
+        input_source = os.getenv("LIBOT_CAMERA_V4L2_DEVICE", "").strip()
+        try:
+            if input_source:
+                cmd = [
+                    "ffmpeg", "-y", "-f", "v4l2", "-framerate", str(fps),
+                    "-video_size", "640x480", "-i", input_source,
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-b:v", "600k", "-f", "rtsp", rtsp_url,
+                ]
+            else:
+                cmd = [
+                    "ffmpeg", "-y", "-re", "-f", "mjpeg", "-i", f"http://127.0.0.1:{snapshot_port}/stream.mjpg",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-b:v", "600k", "-f", "rtsp", rtsp_url,
+                ]
+            self._camera_ffmpeg_process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"status": "accepted", "streaming": True, "protocol": "webrtc_mediamtx", "fps": fps}
+        except OSError as exc:
+            return self._failure(f"Unable to start H.264 MediaMTX publisher: {exc}")
 
     def _stop_camera_stream(self) -> Dict[str, Any]:
-        stop_ev = getattr(self, "_camera_stream_stop", None)
-        if stop_ev is not None:
-            stop_ev.set()
+        if self._camera_ffmpeg_process is not None:
+            self._terminate_process(self._camera_ffmpeg_process)
+            self._camera_ffmpeg_process = None
         return {"status": "accepted", "streaming": False}
-
-    def _camera_stream_worker(self, stop_ev: threading.Event, fps: int) -> None:
-        port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
-        token = os.getenv("LIBOT_CAMERA_STREAM_TOKEN", "").strip()
-        url = f"http://127.0.0.1:{port}/snapshot.jpg"
-        interval = 1.0 / fps
-        while not stop_ev.is_set():
-            started = time.monotonic()
-            try:
-                req = request.Request(url, method="GET")
-                if token:
-                    req.add_header("Authorization", f"Bearer {token}")
-                with request.urlopen(req, timeout=2.0) as resp:
-                    jpeg = resp.read()
-                if jpeg and self.mqtt_transport is not None:
-                    self.mqtt_transport.publish_camera_frame(jpeg)
-            except Exception:
-                time.sleep(0.5)
-            elapsed = time.monotonic() - started
-            if elapsed < interval:
-                stop_ev.wait(interval - elapsed)
-
-    def _set_simulation_speed(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        if not self.use_sim_time:
-            return self._failure("Simulation speed is available only for the SIM runtime.")
-        try:
-            multiplier = int(payload.get("multiplier"))
-        except (TypeError, ValueError, OverflowError):
-            return self._failure("Simulation speed must be one of 1, 2, 3, or 4.")
-        if multiplier not in {1, 2, 3, 4}:
-            return self._failure("Simulation speed must be one of 1, 2, 3, or 4.")
-        if not self.simulation_world or not re.fullmatch(r"[A-Za-z0-9_]+", self.simulation_world):
-            return self._failure("The configured Gazebo world name is invalid.")
-
-        request_text = f"real_time_factor: {float(multiplier):.1f}"
-        try:
-            result = subprocess.run(
-                [
-                    "gz", "service", "-s", f"/world/{self.simulation_world}/set_physics",
-                    "--reqtype", "gz.msgs.Physics", "--reptype", "gz.msgs.Boolean",
-                    "--timeout", "2000", "--req", request_text,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return self._failure(f"Unable to change Gazebo simulation speed: {exc}")
-
-        response_text = f"{result.stdout}\n{result.stderr}".strip()
-        if result.returncode != 0 or not re.search(r"\bdata\s*:\s*true\b", response_text, re.IGNORECASE):
-            detail = response_text or f"gz service exited with code {result.returncode}."
-            return self._failure(f"Gazebo rejected simulation speed {multiplier}x: {detail}")
-        self.simulation_speed = multiplier
-        return {"status": "accepted", "multiplier": multiplier}
 
     def _manual_velocity(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self._node is None or self._stop_pub is None:
@@ -773,7 +754,7 @@ class RobotRuntimeGateway:
                 [
                     "ros2", "launch", "libot_bringup", "mapping.launch.py",
                     "use_hardware:=false",
-                    f"use_sim_time:={'true' if self.use_sim_time else 'false'}",
+                    "use_sim_time:=false",
                 ],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -807,7 +788,7 @@ class RobotRuntimeGateway:
                 [
                     "ros2", "launch", "libot_bringup", "autonomous_mapping.launch.py",
                     "use_hardware:=false",
-                    f"use_sim_time:={'true' if self.use_sim_time else 'false'}",
+                    "use_sim_time:=false",
                 ],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -893,6 +874,23 @@ class RobotRuntimeGateway:
                     time.sleep(0.1)
 
     def _get_backend_json(self, url: str) -> Any:
+        if self.localization_state == "LOCALIZED" and self._active_map_id:
+            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
+            if now - last_saved >= 5.0:
+                try:
+                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.last_pose_path.write_text(
+                        json.dumps({
+                            "map_id": str(self._active_map_id),
+                            "x": float(self.pose.get("x", 0.0)),
+                            "y": float(self.pose.get("y", 0.0)),
+                            "yaw": float(self.pose.get("yaw", 0.0)),
+                        }),
+                        encoding="utf-8",
+                    )
+                    self._last_pose_saved_monotonic = now
+                except Exception:
+                    pass
         if self.mqtt_transport is not None:
             return self.mqtt_transport.request_http("GET", url, timeout=10.0)
         req = request.Request(url, headers={"Accept": "application/json"})
@@ -900,73 +898,227 @@ class RobotRuntimeGateway:
             body = response.read().decode("utf-8").strip()
             return json.loads(body) if body else None
 
-    def get_wait_endpoint(self) -> Dict[str, Any]:
-        """Resolve the active map's explicit WAIT endpoint or its unique PARK endpoint."""
-        return self._resolve_wait_endpoint(park_only=False)
-
-    def get_park_endpoint(self) -> Dict[str, Any]:
-        """Resolve the active map's unique endpoint whose type is PARK."""
-        return self._resolve_wait_endpoint(park_only=True)
-
-    def _resolve_wait_endpoint(self, park_only: bool) -> Dict[str, Any]:
-        with self._lock:
-            map_id = self._active_map_id
+    def _finish_mapping(self, map_id: str) -> Dict[str, Any]:
         if not map_id:
-            raise ValueError("The active map is unavailable; cannot resolve a PARK point.")
+            return self._failure("finish_mapping requires map_id.")
+        tmp_dir = self.var_dir / "tmp_mapping" / map_id
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        stem = str(tmp_dir / "map")
 
-        endpoints = self._get_backend_json(
-            f"{self.backend_url}/api/maps/{map_id}/endpoints"
+        saved = self._save_map(stem)
+        if saved.get("status") not in {"accepted", "ok"}:
+            return saved
+
+        if self._mapping_process is not None:
+            self._terminate_process(self._mapping_process)
+            self._mapping_process = None
+        self._autonomous_mapping_active = False
+        self._publish_stop()
+
+        pgm_path = tmp_dir / "map.pgm"
+        yaml_path = tmp_dir / "map.yaml"
+        if not pgm_path.is_file() or not yaml_path.is_file():
+            return self._failure("SLAM map files were not written to temporary directory.")
+
+        robot_id = getattr(self.device_identity, "robot_id", None) or getattr(self.mqtt_transport, "robot_id", None)
+        if not robot_id:
+            return self._failure("Robot identity missing; cannot upload map.")
+
+        import base64 as _b64
+        payload = json.dumps({
+            "pgmBase64": _b64.b64encode(pgm_path.read_bytes()).decode("ascii"),
+            "yamlText": yaml_path.read_text(encoding="utf-8"),
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.device_identity is not None:
+            headers["X-Robot-Id"] = str(self.device_identity.robot_id)
+            headers["X-Robot-Secret"] = str(self.device_identity.mqtt_secret)
+        req = request.Request(
+            f"{self.backend_url}/api/robots/{robot_id}/maps/{map_id}/upload",
+            data=payload,
+            method="POST",
+            headers=headers,
         )
-        if not isinstance(endpoints, list):
-            raise ValueError("The active map endpoint response is invalid.")
-
-        active: list[Dict[str, Any]] = []
-        for endpoint in endpoints:
-            if not isinstance(endpoint, dict):
-                continue
-            endpoint_map_id = endpoint.get("mapId", endpoint.get("map_id"))
-            if (str(endpoint_map_id or "").casefold() != str(map_id).casefold()
-                    or endpoint.get("isActive", endpoint.get("is_active")) is not True):
-                continue
-            active.append(endpoint)
-
-        def normalized_name(endpoint: Dict[str, Any]) -> str:
-            return " ".join(str(endpoint.get("name", "")).casefold().replace("_", " ")
-                            .replace("-", " ").split())
-
-        park_endpoints = [endpoint for endpoint in active
-                          if (str(endpoint.get("endpointType", endpoint.get("endpoint_type", "")))
-                              .strip().upper() == "PARK"
-                              or normalized_name(endpoint) == "park")]
-        if park_only:
-            candidates = park_endpoints
-        else:
-            named_wait = [endpoint for endpoint in active
-                          if normalized_name(endpoint) in {"wait", "wait point", "waiting point"}]
-            if len(named_wait) > 1:
-                raise ValueError("The active map has multiple active endpoints named as a wait point.")
-            candidates = named_wait or park_endpoints
-        if len(candidates) != 1:
-            if not candidates:
-                raise ValueError("The active map has no active PARK endpoint." if park_only else
-                                 "The active map has no active WAIT-named or PARK endpoint.")
-            raise ValueError("The active map has multiple active PARK endpoints; keep only one.")
-
-        endpoint = candidates[0]
         try:
-            target = {
-                "x": float(endpoint.get("positionX", endpoint.get("position_x"))),
-                "y": float(endpoint.get("positionY", endpoint.get("position_y"))),
-                "theta": float(endpoint.get("theta", 0.0)),
-                "endpoint_id": str(endpoint.get("id", "")),
-            }
-        except (TypeError, ValueError) as exc:
-            raise ValueError("The active map PARK endpoint has invalid coordinates.") from exc
-        if not all(math.isfinite(target[key]) for key in ("x", "y", "theta")) or not target["endpoint_id"]:
-            raise ValueError("The active map PARK endpoint has invalid coordinates or ID.")
-        target["name"] = str(endpoint.get("name") or ("PARK" if park_only else "Wait point"))
-        target["map_id"] = str(map_id)
-        return target
+            with request.urlopen(req, timeout=30.0) as resp:
+                if 200 <= resp.status < 300:
+                    import shutil as _shutil
+                    _shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return {"status": "accepted", "map_id": map_id}
+                return self._failure(f"Map upload failed with HTTP {resp.status}.")
+        except Exception as exc:
+            return self._failure(f"Map upload failed (files kept in {tmp_dir} for retry): {exc}")
+
+    def _activate_map(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        map_id = str(payload.get("map_id") or "").strip()
+        if not map_id:
+            return self._failure("activate_map requires map_id.")
+
+        checksum = str(payload.get("checksum_sha256") or "latest").strip()
+        zones_checksum = str(payload.get("zones_checksum") or "").strip() or None
+        download_url = str(payload.get("download_url") or f"/api/maps/{map_id}/files").strip()
+        zones = payload.get("zones") if isinstance(payload.get("zones"), list) else []
+        endpoints = payload.get("endpoints") if isinstance(payload.get("endpoints"), list) else []
+
+        with self._lock:
+            same_map = (
+                self._active_map_id == map_id
+                and self._active_map_checksum == checksum
+                and self._navigation_process is not None
+                and self._navigation_process.poll() is None
+            )
+        if same_map:
+            if zones_checksum and zones_checksum != self._active_zones_checksum:
+                self._active_zones_checksum = zones_checksum
+                return self._update_navigation_zones({"map_id": map_id, "zones": zones})
+            return {"status": "accepted", "map_id": map_id, "cached": True}
+
+        cache_dir = self.maps_dir / map_id / checksum
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        yaml_path = cache_dir / "map.yaml"
+        pgm_path = cache_dir / "map.pgm"
+
+        if not yaml_path.is_file() or not pgm_path.is_file():
+            try:
+                sep = "&" if "?" in download_url else "?"
+                headers: Dict[str, str] = {}
+                if self.device_identity is not None:
+                    headers["X-Robot-Id"] = str(self.device_identity.robot_id)
+                    headers["X-Robot-Secret"] = str(self.device_identity.mqtt_secret)
+                req = request.Request(
+                    f"{self.backend_url}{download_url}{sep}includeContent=true",
+                    method="GET",
+                    headers=headers,
+                )
+                with request.urlopen(req, timeout=20.0) as resp:
+                    files_data = json.loads(resp.read().decode("utf-8"))
+                import base64 as _b64
+                pgm_path.write_bytes(_b64.b64decode(files_data["pgmBase64"]))
+                yaml_text = str(files_data["yamlText"])
+                yaml_text = re.sub(r"(?m)^image:\s*.*$", "image: map.pgm", yaml_text)
+                yaml_path.write_text(yaml_text, encoding="utf-8")
+            except Exception as exc:
+                self._emit_map_load_failed(map_id, f"Failed to download map files: {exc}")
+                return self._failure(f"Failed to download map files: {exc}")
+
+        if self._mapping_process is not None and self._mapping_process.poll() is None:
+            self._terminate_process(self._mapping_process)
+            self._mapping_process = None
+            self._autonomous_mapping_active = False
+
+        if self._navigation_process is not None and self._navigation_process.poll() is None:
+            self._terminate_process(self._navigation_process)
+            self._navigation_process = None
+
+        self._active_map_endpoints = endpoints
+        self._active_map_checksum = checksum
+        self._active_zones_checksum = zones_checksum
+
+        nav_result = self._start_navigation_mode(str(yaml_path), map_id, zones)
+        if nav_result.get("status") != "accepted":
+            self._emit_map_load_failed(map_id, str(nav_result.get("message") or "Nav2 startup failed."))
+            return nav_result
+
+        threading.Thread(
+            target=self._run_auto_localization,
+            args=(map_id, endpoints),
+            daemon=True,
+        ).start()
+        return {"status": "accepted", "map_id": map_id, "checksum_sha256": checksum}
+
+    def _emit_map_load_failed(self, map_id: str, reason: str) -> None:
+        if self.localization_state == "LOCALIZED" and self._active_map_id:
+            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
+            if now - last_saved >= 5.0:
+                try:
+                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.last_pose_path.write_text(
+                        json.dumps({
+                            "map_id": str(self._active_map_id),
+                            "x": float(self.pose.get("x", 0.0)),
+                            "y": float(self.pose.get("y", 0.0)),
+                            "yaw": float(self.pose.get("yaw", 0.0)),
+                        }),
+                        encoding="utf-8",
+                    )
+                    self._last_pose_saved_monotonic = now
+                except Exception:
+                    pass
+        if self.mqtt_transport is not None:
+            self.mqtt_transport.publish_event(
+                "MAP_LOAD_FAILED",
+                {"map_id": map_id, "reason": reason},
+            )
+
+    def _run_auto_localization(self, map_id: str, endpoints: list[Dict[str, Any]]) -> None:
+        with self._lock:
+            self.localization_state = "LOCALIZING"
+
+        # Layer 1: Last Known Pose
+        if self.last_pose_path.is_file():
+            try:
+                saved = json.loads(self.last_pose_path.read_text(encoding="utf-8"))
+                if str(saved.get("map_id")) == map_id:
+                    self._set_initial_pose(saved)
+                    if self._wait_for_amcl_converged(3.0):
+                        return
+            except Exception:
+                pass
+
+        # Layer 2: CHARGER Endpoint Pose
+        charger = next(
+            (e for e in endpoints if str(e.get("endpoint_type", e.get("endpointType", ""))).upper() == "CHARGER"),
+            None,
+        )
+        if charger is not None:
+            try:
+                self._set_initial_pose({
+                    "x": float(charger.get("x", charger.get("positionX", 0.0))),
+                    "y": float(charger.get("y", charger.get("positionY", 0.0))),
+                    "yaw": float(charger.get("theta", 0.0)),
+                })
+                if self._wait_for_amcl_converged(3.0):
+                    return
+            except Exception:
+                pass
+
+        # Layer 3: AMCL Global Localization + slow 360 spin
+        timeout_sec = max(5.0, float(getattr(self, "AMCL_LOCALIZATION_TIMEOUT_SEC", 20.0)))
+        if self._node is not None:
+            try:
+                from std_srvs.srv import Empty
+                client = self._node.create_client(Empty, "/reinitialize_global_localization")
+                if client.wait_for_service(timeout_sec=2.0):
+                    client.call_async(Empty.Request())
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + timeout_sec
+        while self._running and time.monotonic() < deadline:
+            if self._wait_for_amcl_converged(0.5):
+                self._publish_stop()
+                return
+            if self._stop_pub is not None:
+                from geometry_msgs.msg import Twist
+                twist = Twist()
+                twist.angular.z = min(0.35, float(self.max_angular_speed))
+                self._stop_pub.publish(twist)
+
+        self._publish_stop()
+        # Layer 4: Fallback to UNLOCALIZED so FE prompts manual initialpose
+        with self._lock:
+            if self.localization_state != "LOCALIZED":
+                self.localization_state = "UNLOCALIZED"
+                self.error = "INITIAL_POSE_REQUIRED: Auto-localization timed out; set initial pose manually."
+
+    def _wait_for_amcl_converged(self, timeout_sec: float) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while self._running and time.monotonic() < deadline:
+            with self._lock:
+                if self.localization_state == "LOCALIZED":
+                    return True
+            time.sleep(0.2)
+        return False
 
     @staticmethod
     def _grid_from_saved_map(saved: Any) -> Dict[str, Any]:
@@ -1169,10 +1321,7 @@ class RobotRuntimeGateway:
                 self._map = None
                 self._last_map_post = 0.0
                 self.error = None
-            controller_profile = self._controller_profile_for_runtime(
-                self.execution_mode
-            )
-            defer_navigation_activation = not self.use_sim_time
+            controller_profile = "mecanum"
             self._navigation_process = subprocess.Popen(
                 [
                     "ros2", "launch", "libot_bringup", "navigation.launch.py",
@@ -1180,11 +1329,9 @@ class RobotRuntimeGateway:
                     "use_hardware:=false",
                     "start_workflow_app:=false",
                     "use_rviz:=false",
-                    # On the real robot, wait for AMCL's initial-pose TF
-                    # before activating costmaps. Simulation keeps its
-                    # standalone autostart behavior.
-                    f"autostart_navigation:={'false' if defer_navigation_activation else 'true'}",
-                    f"use_sim_time:={'true' if self.use_sim_time else 'false'}",
+                    # Wait for AMCL's initial-pose TF before activating costmaps.
+                    "autostart_navigation:=false",
+                    "use_sim_time:=false",
                     f"controller_profile:={controller_profile}",
                     "zones_enabled:=true",
                     *[
@@ -1303,20 +1450,19 @@ class RobotRuntimeGateway:
             with self._lock:
                 self._navigation_map_path = str(path)
                 self._active_map_id = str(map_id) if map_id else None
-                self._navigation_lifecycle_started = not defer_navigation_activation
+                self._navigation_lifecycle_started = False
                 self._navigation_lifecycle_paused = False
-                self.navigation_ready_state = self.use_sim_time
-                self.navigation_mode_state = "READY" if self.use_sim_time else "WAITING_INITIAL_POSE"
+                self.navigation_ready_state = False
+                self.navigation_mode_state = "WAITING_INITIAL_POSE"
                 self._navigation_activation_attempted = False
                 self._resume_navigation_after_manual_stop = False
-                self.navigation_mode_state = "ACTIVATING" if self.use_sim_time else "WAITING_INITIAL_POSE"
                 self.localization_state = "UNLOCALIZED"
                 self._pose_map_path = None
-                self.error = None if self.use_sim_time else (
+                self.error = (
                     "INITIAL_POSE_REQUIRED: Set the robot's current pose on the map before sending a goal."
                 )
 
-            if self.use_sim_time:
+            if False:
                 if self._action_client is None or not self._action_client.wait_for_server(
                     timeout_sec=max(0.0, startup_deadline - time.monotonic())
                 ):
@@ -1402,13 +1548,6 @@ class RobotRuntimeGateway:
         values = self._pose_values(pose)
         if values is None:
             return self._failure("Initial pose requires finite x, y and yaw values.")
-        if self.execution_mode == "sim":
-            self._update_pose_from_tf()
-            return {
-                "status": "accepted",
-                "localization_state": self.localization_state,
-                "message": "SIM uses the Gazebo ground-truth pose.",
-            }
         if (
             self._navigation_process is None
             or self._navigation_process.poll() is not None
@@ -1670,8 +1809,6 @@ class RobotRuntimeGateway:
                 self.navigation_mode_state = "READY"
                 self.error = None
                 self._pose_map_path = self._navigation_map_path
-
-        self._return_to_wait_point_after_localization(attempt_id)
 
     def _return_to_wait_point_after_localization(self, attempt_id: int) -> None:
         with self._lock:
@@ -1941,6 +2078,7 @@ class RobotRuntimeGateway:
                     raise ValueError("Navigation zone speed must be numeric.") from exc
                 if not math.isfinite(max_speed) or max_speed <= 0.0:
                     raise ValueError("SPEED_LIMIT requires max_speed greater than zero.")
+                max_speed = min(float(getattr(self, "max_linear_speed", 0.5)), max_speed)
             normalized.append({
                 "zone_type": zone_type,
                 **bounds,
@@ -2351,10 +2489,6 @@ class RobotRuntimeGateway:
         command_id = str(payload.get("command_id") or "").strip()
         if not command_id:
             return self._failure("Navigation goal requires a command_id.")
-        if self.use_sim_time and self._node.get_clock().now().nanoseconds <= 0:
-            return self._failure(
-                "SIM_CLOCK_UNAVAILABLE: No nonzero ROS simulated time has been received on /clock."
-            )
         try:
             timeout_sec = max(1.0, min(float(payload.get("timeout_sec", 180)), 600.0))
         except (TypeError, ValueError, OverflowError):
@@ -2647,8 +2781,6 @@ class RobotRuntimeGateway:
         timer.start()
 
     def _on_amcl_pose(self, message: Any) -> None:
-        if self.execution_mode == "sim":
-            return
         pose = message.pose.pose
         with self._lock:
             self.pose = self._message_pose(pose)
@@ -2829,15 +2961,7 @@ class RobotRuntimeGateway:
         with self._lock:
             self.pose = pose
             self._record_patrol_pose_locked(pose)
-            if self.execution_mode == "sim":
-                self.localization_state = "LOCALIZED"
-            if (
-                self.execution_mode == "sim"
-                and self._navigation_process is not None
-                and self._navigation_process.poll() is None
-            ):
-                self._pose_map_path = self._navigation_map_path
-            elif self._mapping_process is not None and self._mapping_process.poll() is None:
+            if self._mapping_process is not None and self._mapping_process.poll() is None:
                 self._pose_map_path = None
 
     def _on_odom(self, message: Any) -> None:
@@ -2907,6 +3031,23 @@ class RobotRuntimeGateway:
             "originYaw": grid["origin_yaw"],
             "data": grid["data"],
         }
+        if self.localization_state == "LOCALIZED" and self._active_map_id:
+            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
+            if now - last_saved >= 5.0:
+                try:
+                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.last_pose_path.write_text(
+                        json.dumps({
+                            "map_id": str(self._active_map_id),
+                            "x": float(self.pose.get("x", 0.0)),
+                            "y": float(self.pose.get("y", 0.0)),
+                            "yaw": float(self.pose.get("yaw", 0.0)),
+                        }),
+                        encoding="utf-8",
+                    )
+                    self._last_pose_saved_monotonic = now
+                except Exception:
+                    pass
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_map(payload)
             return
@@ -3006,14 +3147,10 @@ class RobotRuntimeGateway:
                 and self._navigation_process.poll() is None
                 and self._navigation_map_path is not None
             ) or (mapping_active and self._autonomous_mapping_active)
-            if self.use_sim_time and self._action_client is not None:
-                self.navigation_ready_state = self._action_client.server_is_ready()
-                self.navigation_mode_state = "READY" if self.navigation_ready_state else "FETCHING_MAP"
             if not navigation_active and self.navigation_ready_state:
-                if not self.use_sim_time:
-                    self.navigation_ready_state = False
-                    self.navigation_mode_state = "ERROR"
-                    self.error = "NAV2_PROCESS_EXITED: The navigation launch process is no longer running."
+                self.navigation_ready_state = False
+                self.navigation_mode_state = "ERROR"
+                self.error = "NAV2_PROCESS_EXITED: The navigation launch process is no longer running."
             payload = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "pose": dict(self.pose),
@@ -3038,6 +3175,23 @@ class RobotRuntimeGateway:
             }
             if report_battery:
                 payload["battery"] = battery
+        if self.localization_state == "LOCALIZED" and self._active_map_id:
+            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
+            if now - last_saved >= 5.0:
+                try:
+                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.last_pose_path.write_text(
+                        json.dumps({
+                            "map_id": str(self._active_map_id),
+                            "x": float(self.pose.get("x", 0.0)),
+                            "y": float(self.pose.get("y", 0.0)),
+                            "yaw": float(self.pose.get("yaw", 0.0)),
+                        }),
+                        encoding="utf-8",
+                    )
+                    self._last_pose_saved_monotonic = now
+                except Exception:
+                    pass
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_telemetry(payload)
         else:

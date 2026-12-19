@@ -165,14 +165,6 @@ class RobotMqttTransport:
             operation, payload = "facilities.get", {"id": route.rsplit("/", 1)[-1]}
         elif route == "/api/facility-guidance/feedback" and normalized_method == "POST":
             operation = "facilities.feedback"
-        elif route.startswith("/api/workflow-data/simulation/books/search") and normalized_method == "GET":
-            operation, payload = "simulation.books.search", {"query": query.get("query", [""])[0]}
-        elif route.startswith("/api/workflow-data/simulation/books/") and normalized_method == "GET":
-            operation, payload = "simulation.books.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route.startswith("/api/workflow-data/simulation/facilities/search") and normalized_method == "GET":
-            operation, payload = "simulation.facilities.search", {"query": query.get("query", [""])[0]}
-        elif route.startswith("/api/workflow-data/simulation/facilities/") and normalized_method == "GET":
-            operation, payload = "simulation.facilities.get", {"id": route.rsplit("/", 1)[-1]}
         elif route == "/api/workflow-data/inventory/scan" and normalized_method == "POST":
             operation = "inventory.scan"
         elif route == "/api/workflow-data/inventory/reports" and normalized_method == "POST":
@@ -187,8 +179,6 @@ class RobotMqttTransport:
             operation = "patrol.report"
         elif route == "/api/workflow-data/patrol/actions" and normalized_method == "POST":
             operation = "patrol.action"
-        elif route == "/api/workflow-data/patrol/captures/simulation" and normalized_method == "POST":
-            operation = "patrol.capture-simulation"
         elif route.endswith("/execution/events/state") and normalized_method == "POST":
             operation, payload = "job.execution.state", {"jobId": route.split("/")[-4], **payload}
         elif route.endswith("/execution/completed") and normalized_method == "POST":

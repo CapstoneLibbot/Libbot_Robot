@@ -26,7 +26,6 @@ class WaitStep(BaseStep):
         self.timeout_sec = None if configured_timeout is None else self._read_float("timeout_sec", default_timeout)
         self.poll_interval_sec = self._read_float("poll_interval_sec", 0.1)
         self.expected_value = self.config.get("expected_value")
-        self.simulation_speed_provider = self.config.get("_simulation_speed_provider")
         self.zone_action_checker = self.config.get("_zone_action_checker")
         self.ui_screen = self.config.get("ui_screen", "WAIT_FOR_TOUCH")
         self.prompt = self.config.get("prompt", "Choose an option to continue")
@@ -132,11 +131,10 @@ class WaitStep(BaseStep):
             if self._matches(value):
                 return "waited"
             now = time.monotonic()
-            speed = self._simulation_speed()
-            remaining -= (now - last_tick) * speed
+            remaining -= now - last_tick
             last_tick = now
             if remaining > 0:
-                time.sleep(min(max(self.poll_interval_sec, 0.01) / speed, remaining / speed))
+                time.sleep(min(max(self.poll_interval_sec, 0.01), remaining))
         return "timeout"
 
     def _wait_duration(self, context: RobotContext, delay: float) -> str:
@@ -144,19 +142,10 @@ class WaitStep(BaseStep):
         while remaining > 0:
             if context.get("workflow_cancelled", False):
                 return "cancelled"
-            speed = self._simulation_speed()
             started = time.monotonic()
-            time.sleep(min(0.1, remaining / speed))
-            remaining -= (time.monotonic() - started) * speed
+            time.sleep(min(0.1, remaining))
+            remaining -= time.monotonic() - started
         return "waited"
-
-    def _simulation_speed(self) -> float:
-        if not callable(self.simulation_speed_provider):
-            return 1.0
-        try:
-            return min(4.0, max(1.0, float(self.simulation_speed_provider())))
-        except (TypeError, ValueError):
-            return 1.0
 
     def _matches(self, value: Any) -> bool:
         if self.expected_value is None:

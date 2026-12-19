@@ -63,10 +63,6 @@ class WorkflowEngine:
 
     def create_step(self, step_def: Dict[str, Any]) -> BaseStep:
         enriched_step = self._with_default_step_config(step_def)
-        if (str(enriched_step.get("type", "")).upper() == "WAIT"
-                and self.runtime_gateway is not None
-                and getattr(self.runtime_gateway, "use_sim_time", False)):
-            enriched_step["_simulation_speed_provider"] = self._simulation_speed
         if self.runtime_gateway is not None:
             enriched_step["_zone_action_checker"] = self.runtime_gateway.navigation_zone_blocking_action
             enriched_step["_runtime_gateway"] = self.runtime_gateway
@@ -79,12 +75,6 @@ class WorkflowEngine:
             raise ValueError(f"Unsupported workflow step type: {step_type or '<missing>'}")
         return step_class(enriched_step)
 
-    def _simulation_speed(self) -> float:
-        try:
-            return min(4.0, max(1.0, float(self.runtime_gateway.simulation_speed)))
-        except (AttributeError, TypeError, ValueError):
-            return 1.0
-
     def run(self) -> None:
         self.run_steps([step.config for step in self.steps])
 
@@ -94,9 +84,7 @@ class WorkflowEngine:
     def execute_step(self, step_def: Dict[str, Any]) -> Dict[str, Any]:
         started_at = datetime.now(timezone.utc).isoformat()
         configuration = step_def.get("params") if isinstance(step_def.get("params"), dict) else step_def
-        execution_mode = str(self.context.get("execution_mode") or "real").lower()
-        if (execution_mode != "sim"
-                and str(step_def.get("type", "")).upper() == "SCAN"
+        if (str(step_def.get("type", "")).upper() == "SCAN"
                 and str(configuration.get("sensor", "")).lower() == "patrol_observation"
                 and self.runtime_gateway is not None):
             observation = self.runtime_gateway.wait_for_patrol_observation(
@@ -482,16 +470,7 @@ class WorkflowEngine:
             result["status"] = "cancelled"
             result["error"] = "LOW_BATTERY: job interrupted at a safe step boundary."
         completion_reported = False
-        should_return_to_park = result.get("status") in {"ok", "error"}
-        if should_return_to_park:
-            idle_wait_event = self._prepare_for_next_task_wait(job_id, result)
-            # Report the terminal job state before the idle grace period so the UI can
-            # update immediately while the robot stays available for another task.
-            completion_reported = self._report_completion_with_retries(job_id, result)
-            if idle_wait_event is not None:
-                should_return_to_park = self._wait_for_next_task(job_id, idle_wait_event, result)
-        if should_return_to_park:
-            self._return_to_wait_point(job_id, result)
+        completion_reported = self._report_completion_with_retries(job_id, result)
         final_status = "cancelled" if result.get("status") == "cancelled" else "completed" if result.get("status") == "ok" else "failed"
         with self.lock:
             self.executions[job_id] = {
@@ -510,154 +489,6 @@ class WorkflowEngine:
                 self._queued_auto_charge = None
         if queued_charge is not None:
             self._start_workflow(queued_charge, allow_safe_queue=True)
-
-    def _prepare_for_next_task_wait(self, job_id: str, result: Dict[str, Any]) -> Optional[threading.Event]:
-        with self.lock:
-            execution = self.executions.get(job_id)
-            if execution is None:
-                return None
-            execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "real").lower()
-            workflow_type = str(execution.get("workflow_type") or "").upper()
-            if (
-                execution_mode != "real"
-                or execution.get("is_auto_charge")
-                or workflow_type == "ROBOT_RETURN_AND_CHARGING"
-            ):
-                return None
-
-            wait_event = threading.Event()
-            execution["status"] = "completed" if result.get("status") == "ok" else "failed"
-            execution["result"] = result
-            execution["waiting_for_next_task"] = True
-            self._idle_wait_events[job_id] = wait_event
-            return wait_event
-
-    def _wait_for_next_task(
-        self,
-        job_id: str,
-        wait_event: threading.Event,
-        workflow_result: Dict[str, Any],
-    ) -> bool:
-        wait_event.wait(timeout=60.0)
-
-        with self.lock:
-            task_received = wait_event.is_set()
-            if self._idle_wait_events.get(job_id) is wait_event:
-                self._idle_wait_events.pop(job_id, None)
-            execution = self.executions.get(job_id)
-            if execution is not None:
-                execution["waiting_for_next_task"] = False
-                # Reserve the robot for the PARK trip atomically with closing the task window.
-                if not task_received and execution.get("status") in {"completed", "failed"}:
-                    execution["status"] = "running"
-
-        workflow_result["next_task_wait"] = {
-            "status": "new_task_received" if task_received else "timeout",
-            "message": (
-                "A new task arrived; the robot will stay available for it."
-                if task_received
-                else "No new task arrived in 1 minute; the robot will return to PARK."
-            ),
-        }
-        return not task_received
-
-    def _return_to_wait_point(self, job_id: str, workflow_result: Dict[str, Any]) -> None:
-        if workflow_result.get("status") not in {"ok", "error"}:
-            return
-        with self.lock:
-            execution = dict(self.executions.get(job_id, {}))
-        execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "real").lower()
-        workflow_type = str(execution.get("workflow_type") or "").upper()
-        if execution_mode != "real" or execution.get("is_auto_charge") or workflow_type == "ROBOT_RETURN_AND_CHARGING":
-            return
-
-        def record_skip(message: str) -> None:
-            detail = {"status": "skipped", "message": message}
-            workflow_result["return_to_wait_point"] = detail
-            with self.lock:
-                current = self.executions.get(job_id)
-                if current is not None:
-                    current["return_to_wait_point"] = detail
-                    current["last_error"] = message
-            print(f"Could not return to PARK: {message}", flush=True)
-
-        if self._is_cancelled(job_id) or self._is_low_battery_preempt_requested(job_id):
-            record_skip("Return was preempted by cancellation or low-battery handling.")
-            return
-
-        get_park_endpoint = getattr(self.runtime_gateway, "get_park_endpoint", None)
-        if not callable(get_park_endpoint):
-            record_skip("Runtime gateway cannot resolve a PARK point.")
-            return
-        try:
-            target = get_park_endpoint()
-        except Exception as exc:
-            record_skip(str(exc))
-            return
-
-        if self._is_cancelled(job_id) or self._is_low_battery_preempt_requested(job_id):
-            record_skip("Return was preempted by cancellation or low-battery handling.")
-            return
-
-        step_def = {
-            "id": "__return_to_wait_point",
-            "name": "Return to PARK",
-            "type": "MOVE",
-            "params": {
-                "target": {key: target[key] for key in ("x", "y", "theta", "endpoint_id")},
-                "speed_mode": "NORMAL",
-                "obstacle_policy": "WAIT_RESUME",
-                "timeout_sec": 180,
-            },
-        }
-        self._set_current_step(job_id, step_def)
-        try:
-            step_result = self.execute_step(step_def)
-        except Exception as exc:
-            now = datetime.now(timezone.utc).isoformat()
-            step_result = {
-                "step_id": step_def["id"],
-                "type": "MOVE",
-                "status": "FAILED",
-                "data": {"status": "error", "message": str(exc)},
-                "error": str(exc),
-                "attempt": 1,
-                "started_at": now,
-                "finished_at": now,
-                "engine_status": "ok",
-                "step": step_def["name"],
-                "step_type": "MOVE",
-                "result": {"status": "error", "message": str(exc)},
-            }
-
-        succeeded = self._step_succeeded(step_result, step_def)
-        step_detail = step_result.get("result", {})
-        error = None if succeeded else str(
-            step_detail.get("message") or step_detail.get("error") or "Could not reach the PARK point."
-        )
-        detail = {
-            "status": "completed" if succeeded else "failed",
-            "endpoint_name": target["name"],
-            "endpoint_id": target["endpoint_id"],
-            "message": error,
-            "result": step_detail,
-        }
-        workflow_result["return_to_wait_point"] = detail
-        workflow_result.setdefault("results", []).append(step_result)
-        workflow_result["requested_count"] = int(workflow_result.get("requested_count", 0)) + 1
-        workflow_result["completed_count"] = int(workflow_result.get("completed_count", 0)) + 1
-        with self.lock:
-            current = self.executions.get(job_id)
-            if current is not None:
-                current["return_to_wait_point"] = detail
-                current["last_result"] = step_detail
-                current["last_error"] = error
-        self._publish_execution(
-            job_id,
-            "STEP_COMPLETED" if succeeded else "STEP_FAILED",
-            result=step_detail,
-            error=error,
-        )
 
     def _set_current_step(self, job_id: str, step_def: Dict[str, Any]) -> None:
         step_type = str(step_def.get("type", "WAIT")).upper()
@@ -1182,14 +1013,9 @@ class WorkflowEngine:
                 )
 
             selected = self._event_value(data, execution.get("result_variable"))
-            execution_mode = str(execution.get("execution_mode") or self.context.get("execution_mode") or "").lower()
             if event_type == "BOOK_SELECTED":
                 expected_book_id = self.context.get("book_id")
-                if execution_mode == "sim":
-                    if expected_book_id and str(selected) != str(expected_book_id):
-                        self.context.set("book_item_id", None)
-                    self.context.set("book_id", selected)
-                elif expected_book_id and str(selected) != str(expected_book_id):
+                if expected_book_id and str(selected) != str(expected_book_id):
                     return self._error(
                         "Selected book does not match the book assigned to this execution.",
                         "INVALID_EVENT_DATA",
@@ -1298,20 +1124,21 @@ class WorkflowEngine:
             scanner = hardware.get("scanner", {})
             if (self.context.metadata.get("inventory_local_scope") or isinstance(self.context.get("selected_shelf"), dict)) and not enriched.get("_inventory_shelf_scan"):
                 enriched.setdefault("timeout_sec", 120)
-            execution_mode = str(self.context.get("execution_mode") or "real").lower()
-            enriched["_execution_mode"] = execution_mode
-            if execution_mode == "real" and str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
+            if str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
                 enriched["device"] = scanner.get("device", enriched.get("device", enriched.get("sensor", "camera")))
-            elif execution_mode == "sim":
-                enriched["device"] = "simulation"
             else:
                 enriched.setdefault("device", scanner.get("device", enriched.get("sensor", "camera")))
             enriched.setdefault("timeout_sec", scanner.get("timeout_sec", 5))
             enriched.setdefault("vision_mode", scanner.get("vision_mode", "local"))
             if enriched.get("_inventory_shelf_scan"):
+                conf_threshold = (
+                    getattr(self.runtime_gateway, "book_detect_conf_threshold", None)
+                    if self.runtime_gateway is not None
+                    else None
+                )
                 enriched["_inventory_visual_detector"] = {
                     "device": scanner.get("device"),
-                    "threshold": scanner.get("patrol_threshold", 0.70),
+                    "threshold": conf_threshold if conf_threshold is not None else 0.50,
                     "backend_base_url": (self.settings.get("backend", {}).get("base_url")
                                          or self.settings.get("runtime", {}).get("backend_url")),
                 }
