@@ -168,10 +168,3 @@ class PatrolObstacleMonitor:
         )
         if result.get("upload_status") != "UPLOADED":
             self.last_error = str(result.get("upload_error") or "Patrol image was not stored.")
-
-    @staticmethod
-    def _endpoint_id(waypoint: Any) -> Optional[str]:
-        if isinstance(waypoint, dict):
-            value = waypoint.get("endpoint_id", waypoint.get("id"))
-            return None if value is None else str(value)
-        return None

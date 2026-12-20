@@ -195,10 +195,8 @@ class RobotRuntimeGateway:
         self._active_map_id: Optional[str] = None
         self._pose_map_path: Optional[str] = None
         self.navigation_ready_state = False
-        self.navigation_mode_state = "STOPPED"
         self._navigation_bootstrap_complete = False
         self._navigation_activation_attempted = False
-        self._navigation_activation_lock = threading.Lock()
         self._manage_navigation_client: Any = None
         self._manage_lifecycle_type: Any = None
         self._get_lifecycle_state_type: Any = None
@@ -873,24 +871,31 @@ class RobotRuntimeGateway:
                 while self._running and time.monotonic() < deadline:
                     time.sleep(0.1)
 
+    def _persist_last_pose_if_needed(self, now: Optional[float] = None) -> None:
+        """Throttled persistence of the current localized pose to disk."""
+        if self.localization_state != "LOCALIZED" or not self._active_map_id:
+            return
+        current_time = time.monotonic() if now is None else now
+        last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
+        if current_time - last_saved < 5.0:
+            return
+        try:
+            self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
+            self.last_pose_path.write_text(
+                json.dumps({
+                    "map_id": str(self._active_map_id),
+                    "x": float(self.pose.get("x", 0.0)),
+                    "y": float(self.pose.get("y", 0.0)),
+                    "yaw": float(self.pose.get("yaw", 0.0)),
+                }),
+                encoding="utf-8",
+            )
+            self._last_pose_saved_monotonic = current_time
+        except Exception:
+            pass
+
     def _get_backend_json(self, url: str) -> Any:
-        if self.localization_state == "LOCALIZED" and self._active_map_id:
-            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
-            if now - last_saved >= 5.0:
-                try:
-                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.last_pose_path.write_text(
-                        json.dumps({
-                            "map_id": str(self._active_map_id),
-                            "x": float(self.pose.get("x", 0.0)),
-                            "y": float(self.pose.get("y", 0.0)),
-                            "yaw": float(self.pose.get("yaw", 0.0)),
-                        }),
-                        encoding="utf-8",
-                    )
-                    self._last_pose_saved_monotonic = now
-                except Exception:
-                    pass
+        self._persist_last_pose_if_needed()
         if self.mqtt_transport is not None:
             return self.mqtt_transport.request_http("GET", url, timeout=10.0)
         req = request.Request(url, headers={"Accept": "application/json"})
@@ -1027,23 +1032,7 @@ class RobotRuntimeGateway:
         return {"status": "accepted", "map_id": map_id, "checksum_sha256": checksum}
 
     def _emit_map_load_failed(self, map_id: str, reason: str) -> None:
-        if self.localization_state == "LOCALIZED" and self._active_map_id:
-            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
-            if now - last_saved >= 5.0:
-                try:
-                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.last_pose_path.write_text(
-                        json.dumps({
-                            "map_id": str(self._active_map_id),
-                            "x": float(self.pose.get("x", 0.0)),
-                            "y": float(self.pose.get("y", 0.0)),
-                            "yaw": float(self.pose.get("yaw", 0.0)),
-                        }),
-                        encoding="utf-8",
-                    )
-                    self._last_pose_saved_monotonic = now
-                except Exception:
-                    pass
+        self._persist_last_pose_if_needed()
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_event(
                 "MAP_LOAD_FAILED",
@@ -1224,14 +1213,6 @@ class RobotRuntimeGateway:
         pgm_temp.replace(pgm_path)
         yaml_temp.replace(yaml_path)
         return yaml_path, pgm_path
-
-    @staticmethod
-    def _controller_profile_for_runtime(execution_mode: str) -> str:
-        return (
-            "diff_drive"
-            if str(execution_mode).strip().lower() == "sim"
-            else "mecanum"
-        )
 
     def _start_navigation_mode(
         self,
@@ -1424,10 +1405,8 @@ class RobotRuntimeGateway:
                 return self._failure("Nav2 map server did not publish /map before startup timed out.")
 
             remaining_startup = max(0.0, startup_deadline - time.monotonic())
-            lifecycle_ready = (
-                self._wait_for_navigation_nodes_unconfigured(timeout_sec=remaining_startup)
-                if defer_navigation_activation
-                else self._wait_for_navigation_nodes_active(timeout_sec=remaining_startup)
+            lifecycle_ready = self._wait_for_navigation_nodes_unconfigured(
+                timeout_sec=remaining_startup
             )
             if not lifecycle_ready:
                 states = self._navigation_lifecycle_states(timeout_sec=1.0)
@@ -1462,19 +1441,6 @@ class RobotRuntimeGateway:
                     "INITIAL_POSE_REQUIRED: Set the robot's current pose on the map before sending a goal."
                 )
 
-            if False:
-                if self._action_client is None or not self._action_client.wait_for_server(
-                    timeout_sec=max(0.0, startup_deadline - time.monotonic())
-                ):
-                    self._terminate_process(self._navigation_process)
-                    self._navigation_process = None
-                    with self._lock:
-                        self.navigation_mode_state = "ERROR"
-                        self.error = "NAV2_ACTIVATION_FAILED: /navigate_to_pose is unavailable."
-                    return self._failure("Nav2 action server did not become available after activation.")
-                self._update_pose_from_tf()
-                with self._lock:
-                    self.navigation_mode_state = "READY"
             return {
                 "status": "accepted",
                 "navigation_mode_state": self.navigation_mode_state,
@@ -1809,41 +1775,6 @@ class RobotRuntimeGateway:
                 self.navigation_mode_state = "READY"
                 self.error = None
                 self._pose_map_path = self._navigation_map_path
-
-    def _return_to_wait_point_after_localization(self, attempt_id: int) -> None:
-        with self._lock:
-            if (
-                attempt_id != self._localization_attempt_id
-                or self.localization_state != "LOCALIZED"
-                or self.navigation_mode_state != "READY"
-            ):
-                return
-
-        try:
-            target = self.get_wait_endpoint()
-        except Exception as exc:
-            self._record_wait_point_return_failure(attempt_id, str(exc))
-            return
-
-        result = self._start_navigation({
-            "command_id": uuid.uuid4().hex,
-            "target": {key: target[key] for key in ("x", "y", "theta")},
-            "speed_mode": "NORMAL",
-            "obstacle_policy": "WAIT_RESUME",
-            "timeout_sec": 180,
-            "_localization_attempt_id": attempt_id,
-        })
-        if result.get("status") != "accepted":
-            self._record_wait_point_return_failure(
-                attempt_id,
-                str(result.get("message") or "Nav2 rejected the wait-point goal."),
-            )
-            return
-
-        print(
-            f"Localized successfully; returning to {target.get('name', 'the wait point')}.",
-            flush=True,
-        )
 
     def _record_wait_point_return_failure(self, attempt_id: int, message: str) -> None:
         with self._lock:
@@ -3031,23 +2962,7 @@ class RobotRuntimeGateway:
             "originYaw": grid["origin_yaw"],
             "data": grid["data"],
         }
-        if self.localization_state == "LOCALIZED" and self._active_map_id:
-            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
-            if now - last_saved >= 5.0:
-                try:
-                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.last_pose_path.write_text(
-                        json.dumps({
-                            "map_id": str(self._active_map_id),
-                            "x": float(self.pose.get("x", 0.0)),
-                            "y": float(self.pose.get("y", 0.0)),
-                            "yaw": float(self.pose.get("yaw", 0.0)),
-                        }),
-                        encoding="utf-8",
-                    )
-                    self._last_pose_saved_monotonic = now
-                except Exception:
-                    pass
+        self._persist_last_pose_if_needed()
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_map(payload)
             return
@@ -3175,23 +3090,7 @@ class RobotRuntimeGateway:
             }
             if report_battery:
                 payload["battery"] = battery
-        if self.localization_state == "LOCALIZED" and self._active_map_id:
-            last_saved = getattr(self, "_last_pose_saved_monotonic", 0.0)
-            if now - last_saved >= 5.0:
-                try:
-                    self.last_pose_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.last_pose_path.write_text(
-                        json.dumps({
-                            "map_id": str(self._active_map_id),
-                            "x": float(self.pose.get("x", 0.0)),
-                            "y": float(self.pose.get("y", 0.0)),
-                            "yaw": float(self.pose.get("yaw", 0.0)),
-                        }),
-                        encoding="utf-8",
-                    )
-                    self._last_pose_saved_monotonic = now
-                except Exception:
-                    pass
+        self._persist_last_pose_if_needed(now)
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_telemetry(payload)
         else:

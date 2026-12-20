@@ -826,7 +826,7 @@ class ScanStep(BaseStep):
             "jobId": job_id,
             "execution_mode": str(context.get("execution_mode") or "real"),
             "status": "RUNNING",
-            "currentStepId": str(self.config.get("id") or "I50"),
+            "stepId": str(self.config.get("id") or "I50"),
             "stepName": str(self.name or "SWEEP_AND_SCAN_SHELF"),
             "stepType": "SCAN",
             "result": {

@@ -55,7 +55,6 @@ class WorkflowEngine:
         self.executions: Dict[str, Dict[str, Any]] = {}
         self._active_navigation: Optional[MoveStep] = None
         self._queued_auto_charge: Optional[Dict[str, Any]] = None
-        self._idle_wait_events: Dict[str, threading.Event] = {}
 
     def load_default_workflow(self) -> None:
         workflow_steps = self.settings.get("workflow", {}).get("steps", [])
@@ -788,9 +787,6 @@ class WorkflowEngine:
 
         queued = False
         with self.lock:
-            for idle_wait_event in self._idle_wait_events.values():
-                idle_wait_event.set()
-
             active = next(
                 ((active_id, item) for active_id, item in self.executions.items()
                  if item.get("status") in {"accepted", "running"}),
@@ -913,11 +909,6 @@ class WorkflowEngine:
             if not isinstance(step_def, dict):
                 return self._error("run_step requires a step object or top-level type.")
             return self.execute_step(step_def)
-
-        if command == "run_workflow":
-            steps = request.get("steps")
-            if not isinstance(steps, list):
-                return self._error("run_workflow requires a steps array.")
             return self.run_steps(steps)
 
         if command == "load_workflow":
