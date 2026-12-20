@@ -798,7 +798,16 @@ class ScanStep(BaseStep):
             "missingQrCount": len(missing_qr_books),
         }
         try:
-            mqtt_transport.request_http("POST", f"{base_url}/api/workflow-data/inventory/evidence", body, timeout=10.0)
+            req = urllib_request.Request(
+                f"{base_url}/api/workflow-data/inventory/evidence",
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            if hasattr(mqtt_transport, "media_access_token"):
+                req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
+            with urllib_request.urlopen(req, timeout=10.0):
+                pass
         except Exception:
             pass
 
