@@ -376,7 +376,7 @@ class ScanStep(BaseStep):
         dataset_dir = str(
             self.config.get("dataset_dir")
             or os.getenv("LIBOT_DATASET_DIR")
-            or "/home/admin/Libbot/dataset_books"
+            or (Path.home() / "Libbot" / "dataset_books")
         )
         save_dataset = bool(
             self.config.get("save_dataset_photos", os.getenv("LIBOT_SAVE_DATASET_PHOTOS", "0") == "1")
@@ -676,33 +676,18 @@ class ScanStep(BaseStep):
         vision_mode = str(os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or "local").strip().lower()
         if vision_mode == "remote":
             return self._inspect_remote_frame(timeout_sec=timeout_sec, with_overlay=with_overlay)
+        from hardware.imx500_client import send_imx500_command
+
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
-        parsed = urlparse(device)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 9011
-        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
+        req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": with_overlay}
+        if save_raw_dir:
+            req_payload["save_raw_dir"] = save_raw_dir
+            req_payload["file_prefix"] = file_prefix
         try:
-            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
-                req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": with_overlay}
-                if save_raw_dir:
-                    req_payload["save_raw_dir"] = save_raw_dir
-                    req_payload["file_prefix"] = file_prefix
-                conn.sendall(json.dumps(req_payload).encode("utf-8") + b"\n")
-                chunks: list[bytes] = []
-                while True:
-                    remaining = deadline - time.monotonic() if deadline is not None else 12.0
-                    if remaining <= 0:
-                        return {"status": "error", "message": "Shelf scan timed out."}
-                    conn.settimeout(min(12.0, remaining))
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
-                        break
-            raw = b"".join(chunks).decode("utf-8").strip()
-            data = json.loads(raw) if raw else {}
+            data = send_imx500_command(device, req_payload, timeout_sec=timeout_sec)
             return data if isinstance(data, dict) else {"status": "error"}
+        except TimeoutError:
+            return {"status": "error", "message": "Shelf scan timed out."}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
@@ -721,28 +706,11 @@ class ScanStep(BaseStep):
         if not base_url:
             return {"status": "error", "message": "backend_base_url is required for remote inventory vision."}
 
+        from hardware.imx500_client import send_imx500_command
+
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
-        parsed = urlparse(device)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 9011
-        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
         try:
-            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
-                conn.sendall(json.dumps({"command": "capture"}).encode("utf-8") + b"\n")
-                chunks: list[bytes] = []
-                while True:
-                    remaining = deadline - time.monotonic() if deadline is not None else 8.0
-                    if remaining <= 0:
-                        return {"status": "error", "message": "Camera capture timed out."}
-                    conn.settimeout(min(8.0, remaining))
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
-                        break
-            raw = b"".join(chunks).decode("utf-8").strip()
-            capture = json.loads(raw) if raw else {}
+            capture = send_imx500_command(device, {"command": "capture"}, timeout_sec=timeout_sec)
             image_base64 = capture.get("image_base64") if isinstance(capture, dict) else None
             if not image_base64:
                 return {"status": "error", "message": str(capture.get("message") if isinstance(capture, dict) else "Camera capture failed.")}

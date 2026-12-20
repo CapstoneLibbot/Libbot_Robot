@@ -5,7 +5,7 @@ import json
 import socket
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from hardware.imx500_client import send_imx500_command
 
 from hardware.qr_code_reader import decode_qr_codes
 
@@ -113,34 +113,13 @@ class BarcodeScanner:
         timeout_sec: float,
         max_response_bytes: int,
     ) -> Dict[str, Any]:
-        host, port = self._scanner_address(str(self.device))
-        with socket.create_connection((host, port), timeout=3) as connection:
-            connection.settimeout(timeout_sec)
-            connection.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            return self._read_json_line(connection, max_response_bytes=max_response_bytes)
-
-    @staticmethod
-    def _scanner_address(device: str) -> tuple[str, int]:
-        parsed = urlparse(device)
-        if parsed.scheme != "imx500-tcp" or not parsed.hostname or parsed.port is None:
-            raise ValueError("Expected imx500-tcp://host:port scanner URL.")
-        return parsed.hostname, parsed.port
-
-    @staticmethod
-    def _read_json_line(connection: socket.socket, max_response_bytes: int = 65536) -> Dict[str, Any]:
-        chunks = bytearray()
-        while len(chunks) < max_response_bytes:
-            data = connection.recv(4096)
-            if not data:
-                break
-            chunks.extend(data)
-            if b"\n" in chunks:
-                break
-        line = bytes(chunks).split(b"\n", 1)[0].decode("utf-8")
-        response = json.loads(line)
-        if not isinstance(response, dict):
-            raise ValueError("Scanner service response must be a JSON object.")
-        return response
+        return send_imx500_command(
+            str(self.device),
+            payload,
+            timeout_sec=timeout_sec,
+            connect_timeout_sec=3.0,
+            max_response_bytes=max_response_bytes,
+        )
 
     def _scan_imx500(
         self,

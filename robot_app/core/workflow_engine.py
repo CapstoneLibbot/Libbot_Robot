@@ -1037,18 +1037,12 @@ class WorkflowEngine:
                 "event_type": event_type,
             }
 
-    def _event_value(self, data: Any, result_variable: Any = None) -> Any:
-        if not isinstance(data, dict):
-            return data
-        if result_variable and result_variable in data:
-            return data[result_variable]
-        for key in (
-            "value", "action", "selectedBookId", "selected_book_id", "bookId", "book_id",
-            "facilityId", "facility_id", "selectedFacilityId", "selected_facility_id", "observation", "rating",
-        ):
-            if key in data:
-                return data[key]
-        return data
+    @staticmethod
+    def _event_value(data: Any, result_variable: Any = None) -> Any:
+        from steps.wait import extract_event_value
+
+        preferred = str(result_variable) if result_variable else None
+        return extract_event_value(data, preferred_key=preferred)
 
     def _validate_book_navigation_target(self) -> Optional[str]:
         book_detail = self.context.get("book_detail")
