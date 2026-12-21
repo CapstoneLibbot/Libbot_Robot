@@ -23,16 +23,20 @@ class NotifyStep(BaseStep):
         message = self.resolve(context, self.message)
         delivery = "delivered"
         if str(self.channel).upper() == "SPEAKER_TTS":
-            try:
-                self.speaker.say(str(message))
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                return {
-                    "status": "error",
-                    "type": "NOTIFY",
-                    "channel": self.channel,
-                    "message": str(message),
-                    "error": str(exc),
-                }
+            capabilities = self.config.get("_capabilities") or {}
+            if capabilities.get("has_speaker") is False:
+                delivery = "skipped"
+            else:
+                try:
+                    self.speaker.say(str(message))
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    return {
+                        "status": "error",
+                        "type": "NOTIFY",
+                        "channel": self.channel,
+                        "message": str(message),
+                        "error": str(exc),
+                    }
         context.set("last_notification", message)
         return {
             "status": "notified",

@@ -65,7 +65,7 @@ class PatrolObstacleMonitor:
         # Finish the stop-and-evidence phase before a canceled goal is retried.
         self._stop.set()
         if self._thread is not None:
-            self._thread.join()
+            self._thread.join(timeout=5.0)
         if not self._saw_ready and not self.last_error and not self._abort.is_set():
             self.last_error = self._last_unavailable_reason or "LiDAR obstacle monitoring did not become ready."
 

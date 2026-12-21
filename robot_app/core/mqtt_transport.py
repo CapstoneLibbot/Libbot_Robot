@@ -7,7 +7,7 @@ import ssl
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional
 from urllib import parse
 
@@ -258,16 +258,7 @@ class RobotMqttTransport:
             self._inflight_commands.add(correlation_id)
 
         try:
-            ttl_seconds = envelope.get("ttl_seconds")
-            expires = envelope.get("expiresAtUtc")
-            is_expired = False
-            if ttl_seconds is not None:
-                try:
-                    is_expired = float(ttl_seconds) <= 0
-                except (TypeError, ValueError):
-                    is_expired = False
-            elif expires:
-                is_expired = datetime.fromisoformat(str(expires).replace("Z", "+00:00")) < datetime.now(timezone.utc)
+            is_expired = self._is_command_expired(envelope)
 
             if is_expired:
                 result: Any = {"status": "error", "message": "Command expired before execution."}
@@ -307,6 +298,33 @@ class RobotMqttTransport:
         finally:
             with self._lock:
                 self._inflight_commands.discard(correlation_id)
+
+    @staticmethod
+    def _is_command_expired(envelope: Dict[str, Any]) -> bool:
+        now = datetime.now(timezone.utc)
+        expires = envelope.get("expiresAtUtc")
+        if expires:
+            try:
+                return datetime.fromisoformat(str(expires).replace("Z", "+00:00")) < now
+            except ValueError:
+                pass
+
+        ttl_seconds = envelope.get("ttl_seconds")
+        if ttl_seconds is not None:
+            try:
+                ttl = float(ttl_seconds)
+            except (TypeError, ValueError):
+                return False
+            if ttl <= 0:
+                return True
+            sent_at = envelope.get("sentAtUtc")
+            if sent_at:
+                try:
+                    sent_dt = datetime.fromisoformat(str(sent_at).replace("Z", "+00:00"))
+                    return sent_dt + timedelta(seconds=ttl) < now
+                except ValueError:
+                    return False
+        return False
 
     def _publish_command_reply(self, reply: Dict[str, Any]) -> None:
         try:

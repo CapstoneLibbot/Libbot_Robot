@@ -90,7 +90,6 @@ class RobotRuntimeGateway:
     def __init__(self, settings: Optional[Dict[str, Any]] = None, mqtt_transport: Any = None):
         config = settings or {}
         runtime = config.get("runtime", {})
-        self.execution_mode = "real"
         self.backend_url = os.getenv(
             "LIBOT_BACKEND_URL",
             runtime.get("backend_url", "http://127.0.0.1:5205"),
@@ -550,12 +549,14 @@ class RobotRuntimeGateway:
         if not robot_id:
             return self._failure("Robot identity is required for MediaMTX streaming.")
 
+        from urllib.parse import quote, urlparse
         mediamtx_host = os.getenv("LIBOT_MEDIAMTX_HOST", "").strip()
         if not mediamtx_host:
-            from urllib.parse import urlparse
             mediamtx_host = urlparse(self.backend_url).hostname or "127.0.0.1"
         mediamtx_port = int(os.getenv("LIBOT_MEDIAMTX_RTSP_PORT", "8554"))
-        rtsp_url = f"rtsp://{robot_id}:{mqtt_secret}@{mediamtx_host}:{mediamtx_port}/robots/{robot_id}"
+        encoded_user = quote(str(robot_id), safe="")
+        encoded_secret = quote(str(mqtt_secret), safe="")
+        rtsp_url = f"rtsp://{encoded_user}:{encoded_secret}@{mediamtx_host}:{mediamtx_port}/robots/{encoded_user}"
 
         fps = max(10, min(int(payload.get("fps", 24)), 30))
         snapshot_port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
@@ -594,17 +595,20 @@ class RobotRuntimeGateway:
     def _manual_velocity(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self._node is None or self._stop_pub is None:
             return self._failure(self.error or "ROS is unavailable.")
-        if self._navigation_process is not None and self._navigation_process.poll() is None:
-            return self._failure("Stop Nav2 before manual control.")
+        if self.navigation_state in {"SENDING", "NAVIGATING"}:
+            return self._failure("Cancel active navigation goal before manual control.")
         try:
             values = (
                 float(payload.get("linear_x", 0.0)),
                 float(payload.get("linear_y", 0.0)),
                 float(payload.get("angular_z", 0.0)),
             )
-            if payload.get("max_wheel_speed_mm_s") is None:
-                raise ValueError("Backend must provide max_wheel_speed_mm_s.")
-            max_wheel_speed_mm_s = float(payload["max_wheel_speed_mm_s"])
+            raw_max_wheel = payload.get("max_wheel_speed_mm_s")
+            max_wheel_speed_mm_s = (
+                float(raw_max_wheel)
+                if raw_max_wheel is not None
+                else float(getattr(self, "max_linear_speed", 0.5)) * 1000.0
+            )
             if not all(math.isfinite(value) for value in values):
                 raise ValueError("Velocity must be finite.")
             if not math.isfinite(max_wheel_speed_mm_s) or max_wheel_speed_mm_s <= 0.0:
@@ -613,10 +617,12 @@ class RobotRuntimeGateway:
             return self._failure(str(exc))
         from geometry_msgs.msg import Twist
 
+        max_lin = max(0.05, float(getattr(self, "max_linear_speed", 0.5) or 0.5))
+        max_ang = max(0.05, float(getattr(self, "max_angular_speed", 1.0) or 1.0))
         message = Twist()
-        message.linear.x = max(-0.7, min(0.7, values[0]))
-        message.linear.y = max(-0.7, min(0.7, values[1]))
-        message.angular.z = max(-0.5, min(0.5, values[2]))
+        message.linear.x = max(-max_lin, min(max_lin, values[0]))
+        message.linear.y = max(-max_lin, min(max_lin, values[1]))
+        message.angular.z = max(-max_ang, min(max_ang, values[2]))
         wheel_speeds = (
             message.linear.x + message.linear.y + self.MANUAL_WHEEL_L_PLUS_W_M * message.angular.z,
             message.linear.x - message.linear.y - self.MANUAL_WHEEL_L_PLUS_W_M * message.angular.z,
@@ -716,21 +722,42 @@ class RobotRuntimeGateway:
         if expired:
             self._publish_stop()
 
+    def _stop_navigation_for_mapping(self) -> None:
+        """Stop Nav2 and clear active map state before entering SLAM mapping."""
+        if self._navigation_process is not None and self._navigation_process.poll() is None:
+            self._terminate_process(self._navigation_process)
+        self._navigation_process = None
+        self._publish_stop()
+        with self._lock:
+            self._localization_attempt_id += 1
+            self._auto_return_pending_attempt_id = None
+            self._amcl_samples.clear()
+            self._map = None
+            self.localization_state = "UNLOCALIZED"
+            self.navigation_mode_state = "STOPPED"
+            self.navigation_ready_state = False
+            self.navigation_state = "IDLE"
+            self.active_goal_id = None
+            self._goal_handle = None
+            self._active_goal_request = None
+            self._pose_map_path = None
+            self._navigation_lifecycle_started = False
+            self._navigation_lifecycle_paused = False
+            self._active_map_id = None
+            self._navigation_map_id = None
+            self._navigation_map_path = None
+            self._navigation_timeout_clear_locked()
+            self.error = None
+
     def _start_mapping(self) -> Dict[str, Any]:
         if self._node is None:
             return self._failure(self.error or "ROS is unavailable.")
-        if self._navigation_process is not None and self._navigation_process.poll() is None:
-            return self._failure("Stop Nav2 before starting SLAM mapping.")
         if self._mapping_process is not None and self._mapping_process.poll() is None:
             if self._autonomous_mapping_active:
                 return self._failure("Stop autonomous mapping before switching to manual SLAM.")
             return {"status": "accepted", "message": "SLAM mapping is already running."}
         try:
-            with self._lock:
-                self._map = None
-                self.localization_state = "UNLOCALIZED"
-                self._pose_map_path = None
-                self.error = None
+            self._stop_navigation_for_mapping()
             self._mapping_process = subprocess.Popen(
                 [
                     "ros2", "launch", "libot_bringup", "mapping.launch.py",
@@ -753,16 +780,11 @@ class RobotRuntimeGateway:
     def _start_autonomous_mapping(self) -> Dict[str, Any]:
         if self._node is None:
             return self._failure(self.error or "ROS is unavailable.")
-        if self._navigation_process is not None and self._navigation_process.poll() is None:
-            return self._failure("Stop Nav2 before starting autonomous mapping.")
         if self._mapping_process is not None and self._mapping_process.poll() is None:
             return self._failure("Stop the current SLAM session before starting autonomous mapping.")
         try:
+            self._stop_navigation_for_mapping()
             with self._lock:
-                self._map = None
-                self.localization_state = "UNLOCALIZED"
-                self._pose_map_path = None
-                self.error = None
                 self._autonomous_mapping_state = "STARTING"
                 self._autonomous_mapping_message = "Starting SLAM and Nav2 frontier exploration."
             self._mapping_process = subprocess.Popen(
@@ -810,8 +832,8 @@ class RobotRuntimeGateway:
                 encoding="utf-8",
             )
             self._last_pose_saved_monotonic = current_time
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Warning: could not persist last_pose.json: {exc}", flush=True)
 
     def _get_backend_json(self, url: str) -> Any:
         self._persist_last_pose_if_needed()
@@ -892,6 +914,7 @@ class RobotRuntimeGateway:
                 and self._navigation_process.poll() is None
             )
         if same_map:
+            self._active_map_endpoints = endpoints
             if zones_checksum and zones_checksum != self._active_zones_checksum:
                 self._active_zones_checksum = zones_checksum
                 return self._update_navigation_zones({"map_id": map_id, "zones": zones})
