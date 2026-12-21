@@ -49,8 +49,8 @@ ps aux | grep -E "main\.py|imx500|robot_control"
 
 ### 2.2 Kiểm tra phần cứng & thư mục lưu state
 ```bash
-# Kiểm tra thiết bị phần cứng (LiDAR, STM32, Loa, Camera)
-ls -l /dev/rplidar /dev/serial0 /dev/snd /dev/video* 2>/dev/null
+# Kiểm tra thiết bị phần cứng (LiDAR, STM32, Camera)
+ls -l /dev/rplidar /dev/serial0 /dev/video* 2>/dev/null
 
 # Kiểm tra thư mục lưu device.json, last_pose.json, cache bản đồ
 ls -la /etc/libot /var/lib/libot

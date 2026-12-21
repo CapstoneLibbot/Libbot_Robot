@@ -741,12 +741,7 @@ class WorkflowEngine:
             else:
                 checks["display"] = "not_required_for_workflow"
             if capabilities.get("has_speaker", True):
-                speaker = hardware.get("speaker", {})
-                if not speaker.get("enabled", False) or not (shutil.which("espeak-ng") or shutil.which("espeak")):
-                    return self._error("Physical workflow requires an enabled speaker and espeak-ng/espeak.", "PREFLIGHT_FAILED", checks=checks)
-                if os.name != "nt" and not os.path.exists("/dev/snd"):
-                    return self._error("Physical workflow speaker device /dev/snd is unavailable.", "PREFLIGHT_FAILED", checks=checks)
-                checks["speaker"] = "ready"
+                checks["speaker"] = "optional_non_blocking"
             else:
                 checks["speaker"] = "disabled_by_capability"
         return {"status": "ok", "checks": checks}

@@ -30,13 +30,8 @@ class NotifyStep(BaseStep):
                 try:
                     self.speaker.say(str(message))
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    return {
-                        "status": "error",
-                        "type": "NOTIFY",
-                        "channel": self.channel,
-                        "message": str(message),
-                        "error": str(exc),
-                    }
+                    print(f"Warning: SPEAKER_TTS skipped ({exc})", flush=True)
+                    delivery = "skipped"
         context.set("last_notification", message)
         return {
             "status": "notified",
