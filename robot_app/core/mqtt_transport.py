@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import ssl
 import threading
@@ -11,6 +12,8 @@ from typing import Any, Callable, Dict, Optional
 from urllib import parse
 
 import paho.mqtt.client as mqtt
+
+logger = logging.getLogger(__name__)
 
 
 class RobotMqttError(OSError):
@@ -232,7 +235,12 @@ class RobotMqttTransport:
                     pending["event"].set()
             elif message.topic == self._topic("backend/command"):
                 threading.Thread(target=self._handle_command, args=(envelope,), daemon=True).start()
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Ignoring malformed MQTT payload on topic %s: %s",
+                getattr(message, "topic", "<unknown>"),
+                exc,
+            )
             return
 
     def _handle_command(self, envelope: Dict[str, Any]) -> None:

@@ -776,8 +776,8 @@ class ScanStep(BaseStep):
                 req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
             with urllib_request.urlopen(req, timeout=10.0):
                 pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to upload inventory evidence to backend: %s", exc)
 
     def _report_sweep_progress(
         self,
@@ -805,5 +805,5 @@ class ScanStep(BaseStep):
         }
         try:
             mqtt_transport.publish_event("job.execution.state", body, timeout=5.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to publish inventory sweep progress: %s", exc)
