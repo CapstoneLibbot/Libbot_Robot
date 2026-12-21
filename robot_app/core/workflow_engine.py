@@ -453,7 +453,6 @@ class WorkflowEngine:
                 **execution,
                 "status": "cancelled" if cancelled_before_start else "running",
                 "job_id": job_id,
-                "execution_mode": execution.get("execution_mode") or self.context.get("execution_mode"),
                 "current_step": None,
                 "current_step_name": None,
                 "current_step_type": None,
@@ -534,7 +533,6 @@ class WorkflowEngine:
         if error is None:
             error = execution.get("last_error")
         body = {
-            "execution_mode": self.context.get("execution_mode") or execution.get("execution_mode"),
             "status": status,
             "stepId": execution.get("current_step"),
             "stepRunId": execution.get("current_step_run_id"),
@@ -770,10 +768,8 @@ class WorkflowEngine:
         validation_error = self._validate_steps(steps)
         if validation_error:
             return self._error(validation_error, "INVALID_WORKFLOW")
-        execution_mode = str(getattr(self.mqtt_transport, "execution_mode", "") or "real").lower()
         runtime_context = {
             "backend_base_url": str(os.getenv("LIBOT_BACKEND_URL") or request.get("backend_base_url") or ""),
-            "execution_mode": execution_mode,
         }
         # Preserve charging behavior for workflows using the current step contract.
         if not workflow_type and any(str(step.get("type", "")).upper() == "NOTIFY"
@@ -803,7 +799,6 @@ class WorkflowEngine:
                 self.executions[job_id] = {
                     "status": "queued",
                     "job_id": job_id,
-                    "execution_mode": execution_mode,
                     "is_auto_charge": True,
                 }
                 queued = True
@@ -819,7 +814,6 @@ class WorkflowEngine:
                 self.executions[job_id] = {
                     "status": "accepted",
                     "job_id": job_id,
-                    "execution_mode": request.get("execution_mode", self.context.get("execution_mode")),
                     "workflow_type": workflow_type,
                     "assigned_book_id": None,
                     "current_step": None,
@@ -1159,7 +1153,6 @@ class WorkflowEngine:
             )
 
         if step_type == "PROCESS_DATA":
-            enriched["_execution_mode"] = str(self.context.get("execution_mode") or "real").lower()
             backend = self.settings.get("backend", {})
             if backend.get("base_url"):
                 enriched.setdefault("backend_base_url", backend["base_url"])

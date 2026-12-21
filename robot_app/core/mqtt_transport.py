@@ -25,13 +25,12 @@ class RobotMqttTransport:
 
     ROOT = "libot/v1"
 
-    def __init__(self, settings: Dict[str, Any], execution_mode: str = "", device_identity: Any = None):
+    def __init__(self, settings: Dict[str, Any], device_identity: Any = None):
         mqtt_settings = settings.get("mqtt", {}) if isinstance(settings.get("mqtt"), dict) else {}
         self.device_identity = device_identity
         self.robot_id: Optional[str] = getattr(device_identity, "robot_id", None) if device_identity is not None else None
         if not self.robot_id:
             raise ValueError("RobotMqttTransport requires device_identity with a valid robot_id.")
-        self.execution_mode = self.robot_id
         self.host = str(device_identity.broker_host)
         self.port = int(device_identity.broker_port)
         self.username = str(device_identity.robot_id)
@@ -218,7 +217,7 @@ class RobotMqttTransport:
         client.subscribe(self._topic("backend/command"), qos=1)
         client.subscribe(self._topic("backend/rpc-reply"), qos=1)
         self._ready.set()
-        self.publish_json(self._topic("robot/status"), {"status": "online", "execution_mode": self.execution_mode}, qos=1, retain=True)
+        self.publish_json(self._topic("robot/status"), {"status": "online"}, qos=1, retain=True)
 
     def _on_disconnect(self, client: mqtt.Client, userdata: Any, disconnect_flags: Any, reason_code: Any, properties: Any) -> None:
         self._ready.clear()
@@ -273,7 +272,6 @@ class RobotMqttTransport:
             reply = {
                 "messageId": uuid.uuid4().hex,
                 "correlationId": correlation_id,
-                "execution_mode": self.execution_mode,
                 "operation": envelope.get("operation", "command"),
                 "sentAtUtc": datetime.now(timezone.utc).isoformat(),
                 "success": succeeded,
@@ -289,7 +287,6 @@ class RobotMqttTransport:
             self._publish_command_reply({
                 "messageId": uuid.uuid4().hex,
                 "correlationId": correlation_id,
-                "execution_mode": self.execution_mode,
                 "operation": envelope.get("operation", "command"),
                 "sentAtUtc": datetime.now(timezone.utc).isoformat(),
                 "success": False,

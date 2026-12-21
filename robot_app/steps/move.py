@@ -357,7 +357,6 @@ class MoveStep(BaseStep):
             or ""
         ).strip().lower() in {"1", "true", "yes", "on"}
         if enable_obstacle_monitor and (self.scan_while_moving or self.speed_mode == "PATROL") \
-                and str(context.get("execution_mode", "real")).lower() == "real" \
                 and self.runtime_gateway is not None \
                 and callable(getattr(self.runtime_gateway, "get_patrol_obstacle_state", None)):
             try:
@@ -375,7 +374,6 @@ class MoveStep(BaseStep):
                         or ""
                     ).strip().rstrip("/"),
                     job_id=str(context.get("job_id") or ""),
-                    execution_mode=str(context.get("execution_mode") or "real"),
                     path_id=str(resolved_goal.get("path_id") or ""),
                     waypoint=requested_target,
                     runtime_gateway=self.runtime_gateway,
