@@ -314,7 +314,7 @@ class RobotRuntimeGateway:
         threading.Thread(target=self._executor.spin, daemon=True).start()
         threading.Thread(target=self._telemetry_loop, daemon=True).start()
         threading.Thread(target=self._map_retry_loop, daemon=True).start()
-        threading.Thread(target=self._auto_navigation_loop, daemon=True).start()
+        # Auto-resume is driven by GET /api/device/config (desired_active_map) and MQTT activate_map.
 
     def stop(self) -> None:
         self._running = False
@@ -794,70 +794,6 @@ class RobotRuntimeGateway:
             self._autonomous_mapping_state = "ERROR"
             self._autonomous_mapping_message = str(exc)
             return self._failure(f"Could not start autonomous mapping: {exc}")
-
-    def _auto_navigation_loop(self) -> None:
-        with self._lock:
-            self.navigation_mode_state = "FETCHING_MAP"
-        while self._running and not self._navigation_bootstrap_complete:
-            # A user can start SLAM while this worker is waiting for the backend.
-            # Do not race the explicit mapping mode by launching Nav2 afterward.
-            if self._mapping_process is not None and self._mapping_process.poll() is None:
-                self._navigation_bootstrap_complete = True
-                return
-            try:
-                latest = self._get_backend_json(
-                    f"{self.backend_url}/api/robot-runtimes/real/maps/latest"
-                )
-                if not isinstance(latest, dict) or not latest.get("id"):
-                    # No saved map is the normal state before the first mapping
-                    # session. Wait quietly instead of surfacing it as a runtime
-                    # error in the mapping UI.
-                    with self._lock:
-                        self.navigation_mode_state = "FETCHING_MAP"
-                        self.navigation_ready_state = False
-                        self.error = None
-                    deadline = time.monotonic() + self.AUTO_NAVIGATION_RETRY_SEC
-                    while self._running and time.monotonic() < deadline:
-                        time.sleep(0.1)
-                    continue
-                map_id = str(latest["id"])
-                saved = self._get_backend_json(f"{self.backend_url}/api/maps/{map_id}")
-                grid = self._grid_from_saved_map(saved)
-                zones_response = self._get_backend_json(
-                    f"{self.backend_url}/api/maps/{map_id}/zones"
-                )
-                zones = self._navigation_zones_from_backend(zones_response, map_id)
-                yaml_path, _ = self._write_grid_files(
-                    grid, self.maps_dir / f"backend_{map_id.replace('-', '')}"
-                )
-                result = self._start_navigation_mode(
-                    str(yaml_path), map_id=map_id, zones=zones
-                )
-                if result.get("status") != "accepted":
-                    raise RuntimeError(str(result.get("message") or "Could not start Nav2."))
-                print(
-                    "Auto-navigation loaded backend zones for map "
-                    f"{map_id}: zones={result.get('zone_counts_by_type', {})}, "
-                    f"mask_cells={result.get('mask_cell_counts_by_layer', {})}",
-                    flush=True,
-                )
-                self._navigation_bootstrap_complete = True
-                return
-            except (
-                OSError,
-                ValueError,
-                RuntimeError,
-                HTTPError,
-                URLError,
-                json.JSONDecodeError,
-            ) as exc:
-                with self._lock:
-                    self.navigation_mode_state = "FETCHING_MAP"
-                    self.navigation_ready_state = False
-                    self.error = f"AUTO_NAVIGATION_WAITING: {exc}"
-                deadline = time.monotonic() + self.AUTO_NAVIGATION_RETRY_SEC
-                while self._running and time.monotonic() < deadline:
-                    time.sleep(0.1)
 
     def _persist_last_pose_if_needed(self, now: Optional[float] = None) -> None:
         """Throttled persistence of the current localized pose to disk."""
@@ -2953,16 +2889,6 @@ class RobotRuntimeGateway:
         self._persist_last_pose_if_needed()
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_map(payload)
-            return
-        req = request.Request(f"{self.backend_url}/api/robot-runtimes/{self.execution_mode}/map",
-                              data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-                              method="POST", headers={"Content-Type": "application/json"})
-        try:
-            with request.urlopen(req, timeout=10.0) as response:
-                response.read()
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(f"BE rejected occupancy map (HTTP {exc.code}): {body}") from exc
 
     def _on_plan(self, message: Any) -> None:
         points = [{"x": float(p.pose.position.x), "y": float(p.pose.position.y)} for p in message.poses]
@@ -3081,16 +3007,6 @@ class RobotRuntimeGateway:
         self._persist_last_pose_if_needed(now)
         if self.mqtt_transport is not None:
             self.mqtt_transport.publish_telemetry(payload)
-        else:
-            body = json.dumps(payload).encode("utf-8")
-            req = request.Request(
-                f"{self.backend_url}/api/robot-runtimes/{self.execution_mode}/telemetry",
-                data=body,
-                method="POST",
-                headers={"Content-Type": "application/json"},
-            )
-            with request.urlopen(req, timeout=2.0):
-                pass
         if report_battery:
             self._last_battery_report_monotonic = now
             self._last_reported_battery_valid = battery is not None

@@ -127,9 +127,7 @@ class RobotMqttTransport:
         operation: Optional[str] = None
         normalized_method = method.upper()
 
-        if route == "/api/robot-runtimes/real/maps/latest" and normalized_method == "GET":
-            operation = "maps.latest"
-        elif route.startswith("/api/maps/"):
+        if route.startswith("/api/maps/"):
             parts = route.split("/")
             if len(parts) == 4 and normalized_method == "GET":
                 operation, payload = "maps.get", {"id": parts[3]}
