@@ -402,129 +402,124 @@ class RobotRuntimeGateway:
         if not isinstance(payload, dict):
             return None
         command = str(payload.get("command", "")).lower()
-        if command == "inspect_shelf":
-            return self._inspect_shelf(with_overlay=bool(payload.get("with_overlay", True)))
-        if command == "set_initial_pose":
-            return self._set_initial_pose(payload.get("pose") or {})
-        if command == "start_navigation":
-            return self._start_navigation(payload)
-        if command == "cancel_navigation":
-            return self._cancel_navigation(str(payload.get("command_id", "")))
-        if command == "manual_velocity":
-            return self._manual_velocity(payload)
-        if command == "manual_stop":
-            if self._navigation_process is not None and self._navigation_process.poll() is None:
-                return self._failure("Stop Nav2 before manual control.")
-            with self._manual_command_lock:
-                acked, ack_error = self._publish_stop_and_wait_for_stm32()
-                hard_error = self._is_stm32_error_status(ack_error)
-                with self._lock:
-                    self._manual_active = False
-                    resume_navigation = bool(payload.get("resume_navigation", False)) and self._resume_navigation_after_manual_stop
-                    map_path = self._navigation_map_path
-                    map_id = self._navigation_map_id
-                    zones = list(self._navigation_zones)
-                    if resume_navigation and not hard_error:
-                        self._resume_navigation_after_manual_stop = False
-                    elif resume_navigation:
-                        self._resume_navigation_after_manual_stop = True
-                if hard_error:
-                    return self._failure(ack_error)
-            if not resume_navigation:
-                result = {
-                    "status": "accepted",
-                    "navigation_active": False,
-                    "navigation_restarted": False,
-                }
-                if acked:
-                    result["stm32_acknowledged"] = True
-                return result
-            if not map_path:
-                with self._lock:
+        handler = self._COMMAND_HANDLERS.get(command)
+        return handler(self, payload) if handler else None
+
+    def _handle_manual_stop_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self._navigation_process is not None and self._navigation_process.poll() is None:
+            return self._failure("Stop Nav2 before manual control.")
+        with self._manual_command_lock:
+            acked, ack_error = self._publish_stop_and_wait_for_stm32()
+            hard_error = self._is_stm32_error_status(ack_error)
+            with self._lock:
+                self._manual_active = False
+                resume_navigation = bool(payload.get("resume_navigation", False)) and self._resume_navigation_after_manual_stop
+                map_path = self._navigation_map_path
+                map_id = self._navigation_map_id
+                zones = list(self._navigation_zones)
+                if resume_navigation and not hard_error:
+                    self._resume_navigation_after_manual_stop = False
+                elif resume_navigation:
                     self._resume_navigation_after_manual_stop = True
-                return self._failure("Nav2 cannot be restarted because no previously used map path is available.")
-            result = self._start_navigation_mode(map_path, map_id, zones)
-            if result.get("status") != "accepted":
-                with self._lock:
-                    self._resume_navigation_after_manual_stop = True
-                return result
-            result = {
+            if hard_error:
+                return self._failure(ack_error)
+        if not resume_navigation:
+            result: Dict[str, Any] = {
                 "status": "accepted",
-                "navigation_active": True,
-                "navigation_restarted": True,
+                "navigation_active": False,
+                "navigation_restarted": False,
             }
             if acked:
                 result["stm32_acknowledged"] = True
             return result
-        if command == "start_mapping":
-            # The real runtime's auto-navigation worker may still be waiting for
-            # a saved map. A mapping request is an explicit mode choice: keep
-            # that worker from starting Nav2 while SLAM is active.
-            self._navigation_bootstrap_complete = True
-            return self._start_mapping()
-        if command == "finish_mapping":
-            return self._finish_mapping(str(payload.get("map_id", "")).strip())
-        if command == "activate_map":
-            return self._activate_map(payload)
-        if command == "start_autonomous_mapping":
-            self._navigation_bootstrap_complete = True
-            return self._start_autonomous_mapping()
-        if command == "stop_autonomous_mapping":
-            self._terminate_process(self._mapping_process)
-            self._mapping_process = None
-            self._autonomous_mapping_active = False
-            self._autonomous_mapping_state = "STOPPED"
-            self._autonomous_mapping_message = "Autonomous mapping stopped."
-            self._publish_stop()
-            return {"status": "accepted"}
-        if command == "stop_mapping":
-            self._terminate_process(self._mapping_process)
-            self._mapping_process = None
-            self._autonomous_mapping_active = False
-            self._autonomous_mapping_state = "STOPPED"
-            self._autonomous_mapping_message = "Mapping stopped."
-            self._publish_stop()
-            return {"status": "accepted"}
-        if command == "save_map":
-            return self._save_map(str(payload.get("file_stem", "")))
-        if command == "start_navigation_mode":
-            return self._start_navigation_mode(
-                str(payload.get("map_path", "")),
-                str(payload.get("map_id", "")).strip() or None,
-                payload.get("zones") if isinstance(payload.get("zones"), list) else [],
-            )
-        if command == "update_navigation_zones":
-            return self._update_navigation_zones(payload)
-        if command == "stop_navigation_mode":
-            self._terminate_process(self._navigation_process)
-            self._navigation_process = None
-            self._publish_stop()
+        if not map_path:
             with self._lock:
-                self._localization_attempt_id += 1
-                self._auto_return_pending_attempt_id = None
-                self._amcl_samples.clear()
-                self.localization_state = "UNLOCALIZED"
-                self.navigation_mode_state = "STOPPED"
-                self.navigation_state = "IDLE"
-                self.active_goal_id = None
-                self._goal_handle = None
-                self._active_goal_request = None
-                self._pose_map_path = None
-                self._navigation_lifecycle_started = False
-                self._navigation_lifecycle_paused = False
-                self._active_map_id = None
-                self._navigation_timeout_clear_locked()
-                self.error = (
-                    "INITIAL_POSE_REQUIRED: Set the robot's current pose on the map "
-                    "before sending a navigation goal."
-                )
-                self._resume_navigation_after_manual_stop = bool(self._navigation_map_path)
-            return {"status": "accepted", "navigation_active": False}
-        if command == "start_camera_stream":
-            return self._start_camera_stream(payload)
-        if command == "stop_camera_stream":
-            return self._stop_camera_stream()
-        return None
+                self._resume_navigation_after_manual_stop = True
+            return self._failure("Nav2 cannot be restarted because no previously used map path is available.")
+        result = self._start_navigation_mode(map_path, map_id, zones)
+        if result.get("status") != "accepted":
+            with self._lock:
+                self._resume_navigation_after_manual_stop = True
+            return result
+        result = {
+            "status": "accepted",
+            "navigation_active": True,
+            "navigation_restarted": True,
+        }
+        if acked:
+            result["stm32_acknowledged"] = True
+        return result
+
+    def _handle_start_mapping_command(self, _payload: Dict[str, Any]) -> Dict[str, Any]:
+        # The real runtime's auto-navigation worker may still be waiting for
+        # a saved map. A mapping request is an explicit mode choice: keep
+        # that worker from starting Nav2 while SLAM is active.
+        self._navigation_bootstrap_complete = True
+        return self._start_mapping()
+
+    def _handle_start_autonomous_mapping_command(self, _payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._navigation_bootstrap_complete = True
+        return self._start_autonomous_mapping()
+
+    def _handle_stop_mapping_command(self, message: str) -> Dict[str, Any]:
+        self._terminate_process(self._mapping_process)
+        self._mapping_process = None
+        self._autonomous_mapping_active = False
+        self._autonomous_mapping_state = "STOPPED"
+        self._autonomous_mapping_message = message
+        self._publish_stop()
+        return {"status": "accepted"}
+
+    def _handle_stop_navigation_mode_command(self, _payload: Dict[str, Any]) -> Dict[str, Any]:
+        self._terminate_process(self._navigation_process)
+        self._navigation_process = None
+        self._publish_stop()
+        with self._lock:
+            self._localization_attempt_id += 1
+            self._auto_return_pending_attempt_id = None
+            self._amcl_samples.clear()
+            self.localization_state = "UNLOCALIZED"
+            self.navigation_mode_state = "STOPPED"
+            self.navigation_state = "IDLE"
+            self.active_goal_id = None
+            self._goal_handle = None
+            self._active_goal_request = None
+            self._pose_map_path = None
+            self._navigation_lifecycle_started = False
+            self._navigation_lifecycle_paused = False
+            self._active_map_id = None
+            self._navigation_timeout_clear_locked()
+            self.error = (
+                "INITIAL_POSE_REQUIRED: Set the robot's current pose on the map "
+                "before sending a navigation goal."
+            )
+            self._resume_navigation_after_manual_stop = bool(self._navigation_map_path)
+        return {"status": "accepted", "navigation_active": False}
+
+    _COMMAND_HANDLERS: Dict[str, Any] = {
+        "inspect_shelf": lambda self, p: self._inspect_shelf(with_overlay=bool(p.get("with_overlay", True))),
+        "set_initial_pose": lambda self, p: self._set_initial_pose(p.get("pose") or {}),
+        "start_navigation": lambda self, p: self._start_navigation(p),
+        "cancel_navigation": lambda self, p: self._cancel_navigation(str(p.get("command_id", ""))),
+        "manual_velocity": lambda self, p: self._manual_velocity(p),
+        "manual_stop": _handle_manual_stop_command,
+        "start_mapping": _handle_start_mapping_command,
+        "finish_mapping": lambda self, p: self._finish_mapping(str(p.get("map_id", "")).strip()),
+        "activate_map": lambda self, p: self._activate_map(p),
+        "start_autonomous_mapping": _handle_start_autonomous_mapping_command,
+        "stop_autonomous_mapping": lambda self, _p: self._handle_stop_mapping_command("Autonomous mapping stopped."),
+        "stop_mapping": lambda self, _p: self._handle_stop_mapping_command("Mapping stopped."),
+        "save_map": lambda self, p: self._save_map(str(p.get("file_stem", ""))),
+        "start_navigation_mode": lambda self, p: self._start_navigation_mode(
+            str(p.get("map_path", "")),
+            str(p.get("map_id", "")).strip() or None,
+            p.get("zones") if isinstance(p.get("zones"), list) else [],
+        ),
+        "update_navigation_zones": lambda self, p: self._update_navigation_zones(p),
+        "stop_navigation_mode": _handle_stop_navigation_mode_command,
+        "start_camera_stream": lambda self, p: self._start_camera_stream(p),
+        "stop_camera_stream": lambda self, _p: self._stop_camera_stream(),
+    }
 
     def _inspect_shelf(self, with_overlay: bool = True) -> Dict[str, Any]:
         from hardware.imx500_client import send_imx500_command

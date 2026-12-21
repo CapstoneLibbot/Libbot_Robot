@@ -28,16 +28,6 @@ class OpenCameraStep(BaseStep):
         self.fps = int(self.config.get("fps", 10))
 
     def execute(self, context: RobotContext) -> Dict[str, Any]:
-        execution_mode = str(context.get("execution_mode") or os.getenv("LIBOT_EXECUTION_MODE") or "real").lower()
-        if execution_mode == "sim":
-            return {
-                "status": "opened",
-                "type": "OPEN_CAMERA",
-                "streaming": True,
-                "fps": self.fps,
-                "delivery": "simulated",
-            }
-
         gateway = self.config.get("_runtime_gateway")
         if gateway is not None and hasattr(gateway, "_start_camera_stream"):
             result = gateway._start_camera_stream({"fps": self.fps})
@@ -83,16 +73,6 @@ class CaptureImageStep(BaseStep):
 
     def execute(self, context: RobotContext) -> Dict[str, Any]:
         captured_at = datetime.now(timezone.utc).isoformat()
-        execution_mode = str(context.get("execution_mode") or os.getenv("LIBOT_EXECUTION_MODE") or "real").lower()
-        if execution_mode == "sim":
-            return {
-                "status": "captured",
-                "type": "CAPTURE_IMAGE",
-                "file_path": None,
-                "bytes": 0,
-                "captured_at": captured_at,
-                "delivery": "simulated",
-            }
 
         gateway = self.config.get("_runtime_gateway")
         try:

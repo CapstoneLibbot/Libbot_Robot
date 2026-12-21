@@ -118,61 +118,67 @@ class RobotMqttTransport:
             self._media_token_expires = expires
             return self._media_token
 
+    _LEGACY_POST_RPC_OPERATIONS: Dict[str, str] = {
+        "/api/book-guidance/feedback": "books.feedback",
+        "/api/facility-guidance/feedback": "facilities.feedback",
+        "/api/workflow-data/inventory/scan": "inventory.scan",
+        "/api/workflow-data/inventory/reports": "inventory.report",
+        "/api/workflow-data/inventory/actions": "inventory.action",
+        "/api/workflow-data/inventory/visual-checks": "inventory.visual-check",
+        "/api/workflow-data/patrol/observations": "patrol.observation",
+        "/api/workflow-data/patrol/reports": "patrol.report",
+        "/api/workflow-data/patrol/actions": "patrol.action",
+    }
+    _LEGACY_SEARCH_RPC_OPERATIONS: Dict[str, str] = {
+        "/api/book-guidance/search": "books.search",
+        "/api/facility-guidance/search": "facilities.search",
+    }
+    _LEGACY_DETAIL_RPC_PREFIXES: tuple[tuple[str, str], ...] = (
+        ("/api/book-guidance/books/", "books.get"),
+        ("/api/facility-guidance/facilities/", "facilities.get"),
+    )
+
+    @classmethod
+    def _resolve_legacy_http_rpc(
+        cls,
+        method: str,
+        route: str,
+        query: Dict[str, list[str]],
+        body: Dict[str, Any],
+    ) -> tuple[str, Dict[str, Any]]:
+        if method == "POST":
+            if route in cls._LEGACY_POST_RPC_OPERATIONS:
+                return cls._LEGACY_POST_RPC_OPERATIONS[route], body
+            if route.endswith("/execution/events/state"):
+                return "job.execution.state", {"jobId": route.split("/")[-4], **body}
+            if route.endswith("/execution/completed"):
+                return "job.execution.completed", {"jobId": route.split("/")[-3], **body}
+        elif method == "GET":
+            if route in cls._LEGACY_SEARCH_RPC_OPERATIONS:
+                return cls._LEGACY_SEARCH_RPC_OPERATIONS[route], {
+                    "query": query.get("query", [""])[0],
+                    "matchMode": query.get("matchMode", ["FUZZY"])[0],
+                }
+            if route.startswith("/api/maps/"):
+                parts = route.split("/")
+                if len(parts) == 4:
+                    return "maps.get", {"id": parts[3]}
+                if len(parts) == 5 and parts[4] in {"zones", "endpoints"}:
+                    return f"maps.{parts[4]}", {"id": parts[3]}
+            for prefix, operation in cls._LEGACY_DETAIL_RPC_PREFIXES:
+                if route.startswith(prefix):
+                    return operation, {"id": route.rsplit("/", 1)[-1]}
+
+        raise RobotMqttError(f"Robot MQTT RPC does not allow {method} {route}.")
+
     def request_http(self, method: str, url: str, body: Any = None, timeout: float = 10.0) -> Any:
         """Translate known legacy robot API routes into named MQTT RPC operations."""
         parsed = parse.urlsplit(url)
         route = parsed.path.rstrip("/")
         query = parse.parse_qs(parsed.query)
         payload: Dict[str, Any] = body if isinstance(body, dict) else {}
-        operation: Optional[str] = None
-        normalized_method = method.upper()
-
-        if route.startswith("/api/maps/"):
-            parts = route.split("/")
-            if len(parts) == 4 and normalized_method == "GET":
-                operation, payload = "maps.get", {"id": parts[3]}
-            elif len(parts) == 5 and normalized_method == "GET" and parts[4] in {"zones", "endpoints"}:
-                operation, payload = f"maps.{parts[4]}", {"id": parts[3]}
-        elif route == "/api/book-guidance/search" and normalized_method == "GET":
-            operation, payload = "books.search", {
-                "query": query.get("query", [""])[0],
-                "matchMode": query.get("matchMode", ["FUZZY"])[0],
-            }
-        elif route.startswith("/api/book-guidance/books/") and normalized_method == "GET":
-            operation, payload = "books.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route == "/api/book-guidance/feedback" and normalized_method == "POST":
-            operation = "books.feedback"
-        elif route == "/api/facility-guidance/search" and normalized_method == "GET":
-            operation, payload = "facilities.search", {
-                "query": query.get("query", [""])[0],
-                "matchMode": query.get("matchMode", ["FUZZY"])[0],
-            }
-        elif route.startswith("/api/facility-guidance/facilities/") and normalized_method == "GET":
-            operation, payload = "facilities.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route == "/api/facility-guidance/feedback" and normalized_method == "POST":
-            operation = "facilities.feedback"
-        elif route == "/api/workflow-data/inventory/scan" and normalized_method == "POST":
-            operation = "inventory.scan"
-        elif route == "/api/workflow-data/inventory/reports" and normalized_method == "POST":
-            operation = "inventory.report"
-        elif route == "/api/workflow-data/inventory/actions" and normalized_method == "POST":
-            operation = "inventory.action"
-        elif route == "/api/workflow-data/inventory/visual-checks" and normalized_method == "POST":
-            operation = "inventory.visual-check"
-        elif route == "/api/workflow-data/patrol/observations" and normalized_method == "POST":
-            operation = "patrol.observation"
-        elif route == "/api/workflow-data/patrol/reports" and normalized_method == "POST":
-            operation = "patrol.report"
-        elif route == "/api/workflow-data/patrol/actions" and normalized_method == "POST":
-            operation = "patrol.action"
-        elif route.endswith("/execution/events/state") and normalized_method == "POST":
-            operation, payload = "job.execution.state", {"jobId": route.split("/")[-4], **payload}
-        elif route.endswith("/execution/completed") and normalized_method == "POST":
-            operation, payload = "job.execution.completed", {"jobId": route.split("/")[-3], **payload}
-
-        if not operation:
-            raise RobotMqttError(f"Robot MQTT RPC does not allow {normalized_method} {route}.")
-        return self.request_operation(operation, payload, timeout)
+        operation, resolved_payload = self._resolve_legacy_http_rpc(method.upper(), route, query, payload)
+        return self.request_operation(operation, resolved_payload, timeout)
 
     def publish_json(self, topic: str, payload: Dict[str, Any], qos: int = 1, retain: bool = False) -> None:
         if not self._ready.is_set():
@@ -217,8 +223,6 @@ class RobotMqttTransport:
     def _on_message(self, client: mqtt.Client, userdata: Any, message: mqtt.MQTTMessage) -> None:
         try:
             envelope = json.loads(message.payload.decode("utf-8"))
-            if not self.robot_id and envelope.get("execution_mode") != self.execution_mode:
-                return
             if message.topic == self._topic("backend/rpc-reply"):
                 correlation_id = str(envelope.get("correlationId") or "")
                 with self._lock:
@@ -319,9 +323,7 @@ class RobotMqttTransport:
         )
 
     def _topic(self, suffix: str) -> str:
-        if self.robot_id:
-            return f"{self.ROOT}/robots/{self.robot_id}/{suffix}"
-        return f"{self.ROOT}/{self.execution_mode}/{suffix}"
+        return f"{self.ROOT}/robots/{self.robot_id}/{suffix}"
 
     @staticmethod
     def _bool_env(name: str, default: Any) -> bool:

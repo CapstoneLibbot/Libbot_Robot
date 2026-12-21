@@ -299,6 +299,38 @@ class CameraFrames:
 
 
 class ScannerRequestHandler(StreamRequestHandler):
+    @staticmethod
+    def _handle_inspect_shelf(camera: CameraFrames, payload: Dict[str, Any]) -> Dict[str, Any]:
+        result = camera.inspect_shelf(
+            with_overlay=bool(payload.get("with_overlay", True)),
+            save_raw_dir=str(payload["save_raw_dir"]) if payload.get("save_raw_dir") else None,
+            file_prefix=str(payload.get("file_prefix") or "shelf"),
+        )
+        overlay_jpeg = result.pop("overlay_jpeg", None)
+        if overlay_jpeg is not None:
+            result["image_base64"] = base64.b64encode(overlay_jpeg).decode("ascii")
+        return result
+
+    @staticmethod
+    def _handle_scan(camera: CameraFrames, payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            timeout_sec = min(max(float(payload.get("timeout_sec", 5)), 0.0), 120.0)
+            quiet_period_sec = min(max(float(payload.get("quiet_period_sec", 0.75)), 0.1), 5.0)
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "timeout_sec and quiet_period_sec must be numeric."}
+        scan_type = str(payload.get("scan_type", "BARCODE")).upper()
+        if scan_type not in {"BARCODE", "QR", "RFID", "CAMERA"}:
+            return {"status": "error", "message": f"Unsupported scan_type '{scan_type}'."}
+        return camera.scan(timeout_sec, scan_type, bool(payload.get("multiple", False)), quiet_period_sec)
+
+    _COMMAND_HANDLERS: Dict[str, Any] = {
+        "ping": lambda camera, _payload: camera.probe(),
+        "capture_obstacle": lambda camera, _payload: camera.capture_obstacle(),
+        "capture": lambda camera, _payload: camera.capture(),
+        "inspect_shelf": _handle_inspect_shelf.__func__,
+        "scan": _handle_scan.__func__,
+    }
+
     def handle(self) -> None:
         camera: CameraFrames = self.server.camera  # type: ignore[attr-defined]
         try:
@@ -306,35 +338,9 @@ class ScannerRequestHandler(StreamRequestHandler):
             payload = json.loads(request.decode("utf-8")) if request else {}
             if not isinstance(payload, dict):
                 response = {"status": "error", "message": "Request must be a JSON object."}
-            elif payload.get("command") == "ping":
-                response = camera.probe()
-            elif payload.get("command") == "capture_obstacle":
-                response = camera.capture_obstacle()
-            elif payload.get("command") == "capture":
-                response = camera.capture()
-            elif payload.get("command") == "inspect_shelf":
-                result = camera.inspect_shelf(
-                    with_overlay=bool(payload.get("with_overlay", True)),
-                    save_raw_dir=str(payload["save_raw_dir"]) if payload.get("save_raw_dir") else None,
-                    file_prefix=str(payload.get("file_prefix") or "shelf"),
-                )
-                overlay_jpeg = result.pop("overlay_jpeg", None)
-                if overlay_jpeg is not None:
-                    result["image_base64"] = base64.b64encode(overlay_jpeg).decode("ascii")
-                response = result
-            elif payload.get("command") == "scan":
-                try:
-                    timeout_sec = min(max(float(payload.get("timeout_sec", 5)), 0.0), 120.0)
-                    quiet_period_sec = min(max(float(payload.get("quiet_period_sec", 0.75)), 0.1), 5.0)
-                    scan_type = str(payload.get("scan_type", "BARCODE")).upper()
-                    if scan_type not in {"BARCODE", "QR", "RFID", "CAMERA"}:
-                        response = {"status": "error", "message": f"Unsupported scan_type '{scan_type}'."}
-                    else:
-                        response = camera.scan(timeout_sec, scan_type, bool(payload.get("multiple", False)), quiet_period_sec)
-                except (TypeError, ValueError):
-                    response = {"status": "error", "message": "timeout_sec and quiet_period_sec must be numeric."}
             else:
-                response = {"status": "error", "message": "Unsupported scanner command."}
+                handler = self._COMMAND_HANDLERS.get(str(payload.get("command") or ""))
+                response = handler(camera, payload) if handler else {"status": "error", "message": "Unsupported scanner command."}
         except Exception as exc:
             response = {"status": "error", "message": str(exc)}
         self.wfile.write(json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n")

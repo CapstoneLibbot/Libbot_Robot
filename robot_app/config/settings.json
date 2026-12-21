@@ -1,15 +1,9 @@
 {
   "runtime": {
-    "id": "real",
     "backend_url": "http://127.0.0.1:5205",
     "telemetry_hz": 5
   },
   "mqtt": {
-    "host": "127.0.0.1",
-    "port": 8883,
-    "use_tls": true,
-    "username": "",
-    "password": "",
     "keepalive_seconds": 30
   },
   "robot": {

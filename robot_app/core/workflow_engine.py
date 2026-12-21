@@ -691,7 +691,7 @@ class WorkflowEngine:
         allow_active_workflow: bool = False,
         require_robot_ui: bool = True,
     ) -> Dict[str, Any]:
-        execution_mode = str(os.getenv("LIBOT_EXECUTION_MODE") or self.settings.get("runtime", {}).get("id", "real")).lower()
+        execution_mode = "real"
         checks: Dict[str, Any] = {"execution_mode": execution_mode}
         with self.lock:
             active_workflow = any(item.get("status") in {"accepted", "running"} for item in self.executions.values())
@@ -768,8 +768,7 @@ class WorkflowEngine:
         validation_error = self._validate_steps(steps)
         if validation_error:
             return self._error(validation_error, "INVALID_WORKFLOW")
-        execution_mode = str(request.get("execution_mode") or getattr(self.mqtt_transport, "execution_mode", "")
-                             or os.getenv("LIBOT_EXECUTION_MODE") or self.settings.get("runtime", {}).get("id", "real")).lower()
+        execution_mode = str(getattr(self.mqtt_transport, "execution_mode", "") or "real").lower()
         runtime_context = {
             "backend_base_url": str(os.getenv("LIBOT_BACKEND_URL") or request.get("backend_base_url") or ""),
             "execution_mode": execution_mode,
@@ -782,8 +781,6 @@ class WorkflowEngine:
         pose = getattr(self.runtime_gateway, "pose", None)
         if isinstance(pose, dict) and "x" in pose and "y" in pose:
             runtime_context["current_pose"] = {"x": pose["x"], "y": pose["y"], "theta": pose.get("theta", pose.get("yaw", 0.0))}
-        if allow_safe_queue and execution_mode != "real":
-            return self._error("Automatic charging is available only for the real runtime.")
 
         queued = False
         with self.lock:

@@ -27,152 +27,21 @@ class ProcessDataStep(BaseStep):
         self.timeout_sec = float(self.config.get("timeout_sec", 30))
         self.mqtt_transport = self.config.get("_mqtt_transport")
 
+    _PATROL_ACTIONS = frozenset({
+        "PATROL_SCOPE",
+        "BUILD_PATROL_COVERAGE_PLAN",
+        "CLASSIFY_PATROL_OBSERVATIONS",
+        "UPDATE_PATH_COVERAGE",
+        "GENERATE_PATROL_REPORT",
+    })
+
     def execute(self, context: RobotContext) -> Any:
         payload = self.resolve(context, self.payload)
         execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").strip().lower()
         base_url = self._resolve_backend_base_url(context)
         action_metadata: Dict[str, Any] = {}
         try:
-            if self.operation == "SEARCH_BOOK":
-                self._require_base_url(base_url)
-                query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
-                search_route = "/api/workflow-data/simulation/books/search" if execution_mode == "sim" else "/api/book-guidance/search"
-                data = self._json_request(f"{base_url}{search_route}?{query}")
-            elif self.operation == "GET_BOOK_DETAIL":
-                self._require_base_url(base_url)
-                book_id = parse.quote(str(payload.get("book_id", "")), safe="")
-                detail_route = "/api/workflow-data/simulation/books" if execution_mode == "sim" else "/api/book-guidance/books"
-                data = self._json_request(f"{base_url}{detail_route}/{book_id}")
-                copies = data.get("bookItems", []) if isinstance(data, dict) else []
-                selected_item_id = context.get("book_item_id") or payload.get("book_item_id")
-                if selected_item_id:
-                    selected_item = next(
-                        (item for item in copies if str(item.get("id", "")).lower() == str(selected_item_id).lower()),
-                        None,
-                    )
-                else:
-                    selected_item = next((item for item in copies
-                        if str(item.get("status", "")).lower() == "available"
-                        and isinstance(item.get("location"), dict)
-                        and isinstance(item["location"].get("endpoint"), dict)), None)
-                if selected_item is None or str(selected_item.get("status", "")).lower() != "available":
-                    raise ValueError("No available copy of this book has a navigation endpoint.")
-                location = selected_item.get("location")
-                endpoint = location.get("endpoint") if isinstance(location, dict) else None
-                if not isinstance(endpoint, dict):
-                    raise ValueError("The selected book copy has no navigation endpoint.")
-                try:
-                    pose = [float(endpoint[key]) for key in ("x", "y", "theta")]
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise ValueError("The selected book copy has an invalid navigation endpoint.") from exc
-                if not all(math.isfinite(value) for value in pose):
-                    raise ValueError("The selected book copy has an invalid navigation endpoint.")
-                data = dict(data)
-                data["location"] = location
-                data["selectedBookItem"] = selected_item
-            elif self.operation == "SAVE_RATING":
-                if execution_mode == "sim":
-                    data = {"status": "simulated", "rating": int(payload.get("rating"))}
-                else:
-                    self._require_base_url(base_url)
-                    data = self._json_request(
-                        f"{base_url}/api/book-guidance/feedback",
-                        method="POST",
-                        body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
-                    )
-            elif self.operation == "SEARCH_FACILITY":
-                self._require_base_url(base_url)
-                query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
-                search_route = "/api/workflow-data/simulation/facilities/search" if execution_mode == "sim" else "/api/facility-guidance/search"
-                data = self._json_request(f"{base_url}{search_route}?{query}")
-            elif self.operation == "GET_FACILITY_DETAIL":
-                self._require_base_url(base_url)
-                facility_id = parse.quote(str(payload.get("facility_id", "")), safe="")
-                detail_route = "/api/workflow-data/simulation/facilities" if execution_mode == "sim" else "/api/facility-guidance/facilities"
-                data = self._json_request(f"{base_url}{detail_route}/{facility_id}")
-            elif self.operation == "SAVE_FACILITY_RATING":
-                if execution_mode == "sim":
-                    data = {"status": "simulated", "rating": int(payload.get("rating"))}
-                else:
-                    self._require_base_url(base_url)
-                    data = self._json_request(
-                        f"{base_url}/api/facility-guidance/feedback",
-                        method="POST",
-                        body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
-                    )
-            elif self.operation == "RECORD_INVENTORY":
-                self._require_base_url(base_url)
-                data = self._json_request(
-                    f"{base_url}/api/workflow-data/inventory/scan",
-                    method="POST",
-                    body={
-                        "jobId": payload.get("job_id") or context.get("job_id"),
-                        "execution_mode": execution_mode,
-                        "barcode": payload.get("barcode"),
-                        "shelfCode": payload.get("shelf_code"),
-                    },
-                )
-            elif self.operation == "FINALIZE_INVENTORY":
-                self._require_base_url(base_url)
-                data = self._json_request(
-                    f"{base_url}/api/workflow-data/inventory/reports",
-                    method="POST",
-                    body={
-                        "jobId": payload.get("job_id") or context.get("job_id"),
-                        "execution_mode": execution_mode,
-                        "shelfCode": payload.get("shelf_code"),
-                        "scopeType": payload.get("scope_type", "SHELF"),
-                        "reportType": payload.get("report_type", "INVENTORY"),
-                    },
-                )
-            elif self.operation == "ADVANCE_PATROL_ENDPOINT":
-                endpoints = payload.get("target_endpoints") if isinstance(payload, dict) else None
-                if not isinstance(endpoints, list) or not endpoints:
-                    raise ValueError("target_endpoints must be a non-empty list.")
-                if any(not isinstance(endpoint, dict) or not all(key in endpoint for key in ("endpoint_id", "x", "y", "theta")) for endpoint in endpoints):
-                    raise ValueError("Each patrol endpoint must contain endpoint_id, x, y and theta.")
-                with context.lock:
-                    visit_id = context.metadata.get("step_visit_id")
-                    if visit_id is not None and context.metadata.get("patrol_endpoint_visit_id") == visit_id:
-                        index = int(context.metadata["patrol_endpoint_index"])
-                    else:
-                        index = int(context.metadata.get("patrol_endpoint_index", -1)) + 1
-                        context.metadata["patrol_endpoint_index"] = index
-                        context.metadata["patrol_endpoint_visit_id"] = visit_id
-                data = {"selected_endpoint": endpoints[index] if index < len(endpoints) else None,
-                        "has_next": index < len(endpoints)}
-            elif self.operation == "ADVANCE_INVENTORY_SCOPE":
-                shelves = payload.get("shelves") if isinstance(payload, dict) else None
-                mapping = self.config.get("output_mapping") or {}
-                legacy_mapping = isinstance(mapping, dict) and "data.current_shelf" in mapping
-                if isinstance(payload, dict) and "current_shelf_index" not in payload and not legacy_mapping:
-                    if not isinstance(shelves, list):
-                        raise ValueError("Inventory shelves must be a list.")
-                    with context.lock:
-                        context.metadata["inventory_local_scope"] = True
-                        visit_id = context.metadata.get("step_visit_id")
-                        if visit_id is not None and context.metadata.get("selected_shelf_visit_id") == visit_id:
-                            idx = int(context.metadata["selected_shelf_index"])
-                        else:
-                            idx = int(context.metadata.get("selected_shelf_index", -1)) + 1
-                            context.metadata["selected_shelf_index"] = idx
-                            context.metadata["selected_shelf_visit_id"] = visit_id
-                    data = {"selected_shelf": shelves[idx] if idx < len(shelves) else None,
-                            "has_next": idx < len(shelves)}
-                else:
-                    shelves = shelves if isinstance(shelves, list) else (context.get("inventory_shelves") or [])
-                    raw_idx = payload.get("current_shelf_index") if isinstance(payload, dict) else None
-                    idx = -1 if raw_idx is None else int(raw_idx)
-                    next_idx = idx + 1
-                    has_next = 0 <= next_idx < len(shelves)
-                    current_shelf = shelves[next_idx] if has_next else None
-                    data = {
-                        "current_shelf": current_shelf,
-                        "current_shelf_index": next_idx,
-                        "has_next": has_next,
-                        "remaining_count": max(0, len(shelves) - next_idx),
-                    }
-            elif self.operation in INVENTORY_ACTIONS:
+            if self.operation in INVENTORY_ACTIONS:
                 inventory_result = InventoryActionClient(self._json_request, self._idempotency_key).execute(
                     self.operation,
                     payload if isinstance(payload, dict) else {},
@@ -182,73 +51,237 @@ class ProcessDataStep(BaseStep):
                 )
                 context.set("processed_data", inventory_result)
                 return inventory_result
-            elif self.operation == "RECORD_PATROL_OBSERVATION":
-                self._require_base_url(base_url)
-                data = self._json_request(
-                    f"{base_url}/api/workflow-data/patrol/observations",
-                    method="POST",
-                    body={
-                        "jobId": payload.get("job_id") or context.get("job_id"),
-                        "execution_mode": execution_mode,
-                        "observation": payload.get("observation"),
-                    },
-                )
-            elif self.operation == "CAPTURE_PATROL_ENDPOINT":
-                data = self._capture_patrol_endpoint(payload, execution_mode, base_url, context)
-            elif self.operation == "FINALIZE_PATROL":
-                self._require_base_url(base_url)
-                data = self._json_request(
-                    f"{base_url}/api/workflow-data/patrol/reports",
-                    method="POST",
-                    body={
-                        "jobId": payload.get("job_id") or context.get("job_id"),
-                        "execution_mode": execution_mode,
-                    },
-                )
-            elif self.operation in {
-                "PATROL_SCOPE",
-                "BUILD_PATROL_COVERAGE_PLAN",
-                "CLASSIFY_PATROL_OBSERVATIONS",
-                "UPDATE_PATH_COVERAGE",
-                "GENERATE_PATROL_REPORT",
-            }:
-                self._require_base_url(base_url)
-                action_payload = dict(payload) if isinstance(payload, dict) else {}
-                if self.operation == "UPDATE_PATH_COVERAGE":
-                    action_payload["status"] = "AUTO"
-                    action_payload["move_status"] = context.get("move_status")
-                    action_payload["move_message"] = context.get("move_message")
-                if self.operation == "GENERATE_PATROL_REPORT":
-                    action_payload.setdefault("target_endpoints", context.get("target_endpoints"))
-                action_response = self._json_request(
-                    f"{base_url}/api/workflow-data/patrol/actions",
-                    method="POST",
-                    body={
-                        "jobId": action_payload.get("job_id") or context.get("job_id"),
-                        "execution_mode": execution_mode,
-                        "action": self.operation,
-                        "payload": action_payload,
-                        "idempotencyKey": self._idempotency_key(action_payload, context),
-                    },
-                )
-                if not isinstance(action_response, dict) or str(action_response.get("action_status", "")).upper() != "SUCCEEDED":
-                    raise ValueError("Patrol action returned an invalid response.")
-                data = action_response.get("data")
-                action_metadata = {
-                    "action_status": action_response.get("action_status"),
-                    "request_id": action_response.get("request_id"),
-                    "affected_records": action_response.get("affected_records", 0),
-                }
+
+            if self.operation in self._PATROL_ACTIONS:
+                data, action_metadata = self._execute_patrol_action(payload, execution_mode, base_url, context)
             elif self.operation in {"IDENTITY", ""}:
                 data = payload
             else:
-                return self._error(f"Unsupported PROCESS_DATA action: {self.operation}")
+                handler_name = self._OPERATION_HANDLERS.get(self.operation)
+                if not handler_name:
+                    return self._error(f"Unsupported PROCESS_DATA action: {self.operation}")
+                data = getattr(self, handler_name)(payload, execution_mode, base_url, context)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return self._error(str(exc))
 
         result = {"status": "processed", "type": "PROCESS_DATA", "action": self.operation, "data": data, **action_metadata}
         context.set("processed_data", result)
         return result
+
+    _OPERATION_HANDLERS: Dict[str, str] = {
+        "SEARCH_BOOK": "_op_search_book",
+        "GET_BOOK_DETAIL": "_op_get_book_detail",
+        "SAVE_RATING": "_op_save_rating",
+        "SEARCH_FACILITY": "_op_search_facility",
+        "GET_FACILITY_DETAIL": "_op_get_facility_detail",
+        "SAVE_FACILITY_RATING": "_op_save_facility_rating",
+        "RECORD_INVENTORY": "_op_record_inventory",
+        "FINALIZE_INVENTORY": "_op_finalize_inventory",
+        "ADVANCE_PATROL_ENDPOINT": "_op_advance_patrol_endpoint",
+        "ADVANCE_INVENTORY_SCOPE": "_op_advance_inventory_scope",
+        "RECORD_PATROL_OBSERVATION": "_op_record_patrol_observation",
+        "CAPTURE_PATROL_ENDPOINT": "_capture_patrol_endpoint",
+        "FINALIZE_PATROL": "_op_finalize_patrol",
+    }
+
+    def _op_search_book(self, payload: Any, _mode: str, base_url: str, _ctx: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
+        return self._json_request(f"{base_url}/api/book-guidance/search?{query}")
+
+    def _op_get_book_detail(self, payload: Any, _mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        book_id = parse.quote(str(payload.get("book_id", "")), safe="")
+        data = self._json_request(f"{base_url}/api/book-guidance/books/{book_id}")
+        copies = data.get("bookItems", []) if isinstance(data, dict) else []
+        selected_item_id = context.get("book_item_id") or payload.get("book_item_id")
+        if selected_item_id:
+            selected_item = next(
+                (item for item in copies if str(item.get("id", "")).lower() == str(selected_item_id).lower()),
+                None,
+            )
+        else:
+            selected_item = next((
+                item for item in copies
+                if str(item.get("status", "")).lower() == "available"
+                and isinstance(item.get("location"), dict)
+                and isinstance(item["location"].get("endpoint"), dict)
+            ), None)
+        if selected_item is None or str(selected_item.get("status", "")).lower() != "available":
+            raise ValueError("No available copy of this book has a navigation endpoint.")
+        location = selected_item.get("location")
+        endpoint = location.get("endpoint") if isinstance(location, dict) else None
+        if not isinstance(endpoint, dict):
+            raise ValueError("The selected book copy has no navigation endpoint.")
+        try:
+            pose = [float(endpoint[key]) for key in ("x", "y", "theta")]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("The selected book copy has an invalid navigation endpoint.") from exc
+        if not all(math.isfinite(value) for value in pose):
+            raise ValueError("The selected book copy has an invalid navigation endpoint.")
+        return {**dict(data), "location": location, "selectedBookItem": selected_item}
+
+    def _op_save_rating(self, payload: Any, _mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        return self._json_request(
+            f"{base_url}/api/book-guidance/feedback",
+            method="POST",
+            body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
+        )
+
+    def _op_search_facility(self, payload: Any, _mode: str, base_url: str, _ctx: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
+        return self._json_request(f"{base_url}/api/facility-guidance/search?{query}")
+
+    def _op_get_facility_detail(self, payload: Any, _mode: str, base_url: str, _ctx: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        facility_id = parse.quote(str(payload.get("facility_id", "")), safe="")
+        return self._json_request(f"{base_url}/api/facility-guidance/facilities/{facility_id}")
+
+    def _op_save_facility_rating(self, payload: Any, _mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        return self._json_request(
+            f"{base_url}/api/facility-guidance/feedback",
+            method="POST",
+            body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
+        )
+
+    def _op_record_inventory(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        return self._json_request(
+            f"{base_url}/api/workflow-data/inventory/scan",
+            method="POST",
+            body={
+                "jobId": payload.get("job_id") or context.get("job_id"),
+                "execution_mode": execution_mode,
+                "barcode": payload.get("barcode"),
+                "shelfCode": payload.get("shelf_code"),
+            },
+        )
+
+    def _op_finalize_inventory(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        return self._json_request(
+            f"{base_url}/api/workflow-data/inventory/reports",
+            method="POST",
+            body={
+                "jobId": payload.get("job_id") or context.get("job_id"),
+                "execution_mode": execution_mode,
+                "shelfCode": payload.get("shelf_code"),
+                "scopeType": payload.get("scope_type", "SHELF"),
+                "reportType": payload.get("report_type", "INVENTORY"),
+            },
+        )
+
+    def _op_advance_patrol_endpoint(self, payload: Any, _mode: str, _base_url: str, context: RobotContext) -> Dict[str, Any]:
+        endpoints = payload.get("target_endpoints") if isinstance(payload, dict) else None
+        if not isinstance(endpoints, list) or not endpoints:
+            raise ValueError("target_endpoints must be a non-empty list.")
+        if any(not isinstance(endpoint, dict) or not all(key in endpoint for key in ("endpoint_id", "x", "y", "theta")) for endpoint in endpoints):
+            raise ValueError("Each patrol endpoint must contain endpoint_id, x, y and theta.")
+        with context.lock:
+            visit_id = context.metadata.get("step_visit_id")
+            if visit_id is not None and context.metadata.get("patrol_endpoint_visit_id") == visit_id:
+                index = int(context.metadata["patrol_endpoint_index"])
+            else:
+                index = int(context.metadata.get("patrol_endpoint_index", -1)) + 1
+                context.metadata["patrol_endpoint_index"] = index
+                context.metadata["patrol_endpoint_visit_id"] = visit_id
+        return {
+            "selected_endpoint": endpoints[index] if index < len(endpoints) else None,
+            "has_next": index < len(endpoints),
+        }
+
+    def _op_advance_inventory_scope(self, payload: Any, _mode: str, _base_url: str, context: RobotContext) -> Dict[str, Any]:
+        shelves = payload.get("shelves") if isinstance(payload, dict) else None
+        mapping = self.config.get("output_mapping") or {}
+        legacy_mapping = isinstance(mapping, dict) and "data.current_shelf" in mapping
+        if isinstance(payload, dict) and "current_shelf_index" not in payload and not legacy_mapping:
+            if not isinstance(shelves, list):
+                raise ValueError("Inventory shelves must be a list.")
+            with context.lock:
+                context.metadata["inventory_local_scope"] = True
+                visit_id = context.metadata.get("step_visit_id")
+                if visit_id is not None and context.metadata.get("selected_shelf_visit_id") == visit_id:
+                    idx = int(context.metadata["selected_shelf_index"])
+                else:
+                    idx = int(context.metadata.get("selected_shelf_index", -1)) + 1
+                    context.metadata["selected_shelf_index"] = idx
+                    context.metadata["selected_shelf_visit_id"] = visit_id
+            return {
+                "selected_shelf": shelves[idx] if idx < len(shelves) else None,
+                "has_next": idx < len(shelves),
+            }
+        shelves = shelves if isinstance(shelves, list) else (context.get("inventory_shelves") or [])
+        raw_idx = payload.get("current_shelf_index") if isinstance(payload, dict) else None
+        idx = -1 if raw_idx is None else int(raw_idx)
+        next_idx = idx + 1
+        has_next = 0 <= next_idx < len(shelves)
+        return {
+            "current_shelf": shelves[next_idx] if has_next else None,
+            "current_shelf_index": next_idx,
+            "has_next": has_next,
+            "remaining_count": max(0, len(shelves) - next_idx),
+        }
+
+    def _op_record_patrol_observation(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        return self._json_request(
+            f"{base_url}/api/workflow-data/patrol/observations",
+            method="POST",
+            body={
+                "jobId": payload.get("job_id") or context.get("job_id"),
+                "execution_mode": execution_mode,
+                "observation": payload.get("observation"),
+            },
+        )
+
+    def _op_finalize_patrol(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+        self._require_base_url(base_url)
+        return self._json_request(
+            f"{base_url}/api/workflow-data/patrol/reports",
+            method="POST",
+            body={
+                "jobId": payload.get("job_id") or context.get("job_id"),
+                "execution_mode": execution_mode,
+            },
+        )
+
+    def _execute_patrol_action(
+        self,
+        payload: Any,
+        execution_mode: str,
+        base_url: str,
+        context: RobotContext,
+    ) -> tuple[Any, Dict[str, Any]]:
+        self._require_base_url(base_url)
+        action_payload = dict(payload) if isinstance(payload, dict) else {}
+        if self.operation == "UPDATE_PATH_COVERAGE":
+            action_payload["status"] = "AUTO"
+            action_payload["move_status"] = context.get("move_status")
+            action_payload["move_message"] = context.get("move_message")
+        if self.operation == "GENERATE_PATROL_REPORT":
+            action_payload.setdefault("target_endpoints", context.get("target_endpoints"))
+        action_response = self._json_request(
+            f"{base_url}/api/workflow-data/patrol/actions",
+            method="POST",
+            body={
+                "jobId": action_payload.get("job_id") or context.get("job_id"),
+                "execution_mode": execution_mode,
+                "action": self.operation,
+                "payload": action_payload,
+                "idempotencyKey": self._idempotency_key(action_payload, context),
+            },
+        )
+        if not isinstance(action_response, dict) or str(action_response.get("action_status", "")).upper() != "SUCCEEDED":
+            raise ValueError("Patrol action returned an invalid response.")
+        metadata = {
+            "action_status": action_response.get("action_status"),
+            "request_id": action_response.get("request_id"),
+            "affected_records": action_response.get("affected_records", 0),
+        }
+        return action_response.get("data"), metadata
 
     def _capture_patrol_endpoint(
         self,
@@ -263,20 +296,6 @@ class ProcessDataStep(BaseStep):
         endpoint_id = str(values.get("endpoint_id") or "")
         endpoint_name = str(values.get("endpoint_name") or "")
         evidence_id = str(uuid.uuid4())
-        if execution_mode == "sim":
-            self._require_base_url(base_url)
-            result = self._json_request(
-                f"{base_url}/api/workflow-data/patrol/captures/simulation",
-                method="POST",
-                body={
-                    "jobId": job_id,
-                    "pathId": path_id,
-                    "evidenceId": evidence_id,
-                    "endpointId": endpoint_id,
-                    "endpointName": endpoint_name,
-                },
-            )
-            return {"capture_status": "SIMULATED", "evidence_id": evidence_id, **(result if isinstance(result, dict) else {})}
 
         self._require_base_url(base_url)
         from hardware.barcode_scanner import BarcodeScanner

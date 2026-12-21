@@ -12,20 +12,19 @@ x-ros2-common: &ros2-common
     - ../maps:/ros2_ws/maps
     - ../logs:/ros2_ws/logs
     - ../mqtt-ca.crt:/mqtt-certs/ca.crt:ro
+    - /etc/libot:/etc/libot
+    - /var/lib/libot:/var/lib/libot
     - /tmp/.X11-unix:/tmp/.X11-unix:rw
   environment:
     RMW_IMPLEMENTATION: rmw_fastrtps_cpp
     ROS_DOMAIN_ID: "7"
     ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
     LIBOT_BACKEND_URL: "${LIBOT_BACKEND_URL:-http://127.0.0.1:5205}"
-    LIBOT_MQTT_HOST: "${LIBOT_MQTT_HOST:-mqtt.example.com}"
-    LIBOT_MQTT_PORT: "${LIBOT_MQTT_PORT:-8883}"
-    LIBOT_MQTT_USERNAME: "${LIBOT_MQTT_USERNAME:-real}"
-    LIBOT_MQTT_PASSWORD: "${LIBOT_MQTT_PASSWORD:-}"
-    LIBOT_MQTT_TLS: "${LIBOT_MQTT_TLS:-true}"
     LIBOT_MQTT_CA_CERT: "${LIBOT_MQTT_CA_CERT:-/mqtt-certs/ca.crt}"
     LIBOT_CAMERA_STREAM_PORT: "${LIBOT_CAMERA_STREAM_PORT:-9012}"
     LIBOT_CAMERA_STREAM_TOKEN: "${LIBOT_CAMERA_STREAM_TOKEN:-}"
+    LIBOT_SETUP_PORT: "${LIBOT_SETUP_PORT:-8088}"
+    LIBOT_FACTORY_SETUP_PIN: "${LIBOT_FACTORY_SETUP_PIN:-}"
     LIBOT_PATROL_STATIC_MARGIN_M: "${LIBOT_PATROL_STATIC_MARGIN_M:-0.15}"
     DISPLAY: "${DISPLAY:-:0}"
     QT_X11_NO_MITSHM: "1"
@@ -41,28 +40,3 @@ services:
     command: >-
       bash -lc "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash &&
       ros2 launch libot_bringup robot_control.launch.py start_foxglove_bridge:=false"
-
-  ros2-simulation:
-    <<: *ros2-common
-    profiles: [simulation]
-    container_name: libot_ros2_simulation
-    network_mode: bridge
-    ports:
-      - "8765:8765"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    environment:
-      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-      ROS_DOMAIN_ID: "7"
-      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
-      LIBOT_EXECUTION_MODE: sim
-      LIBOT_MQTT_USERNAME: "${LIBOT_MQTT_SIM_USERNAME:-sim}"
-      LIBOT_MQTT_PASSWORD: "${LIBOT_MQTT_SIM_PASSWORD:-}"
-      LIBOT_SIM_WORLD: library
-      LIBOT_BACKEND_URL: "${LIBOT_BACKEND_URL:-http://host.docker.internal:5205}"
-      DISPLAY: "${DISPLAY:-:0}"
-      QT_X11_NO_MITSHM: "1"
-    command: >-
-      bash -lc "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash &&
-      ros2 launch libot_bringup simulation_navigation.launch.py
-      backend_url:=$${LIBOT_BACKEND_URL}"
