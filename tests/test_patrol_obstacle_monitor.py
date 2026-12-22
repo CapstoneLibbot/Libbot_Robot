@@ -25,7 +25,7 @@ class FakeGateway:
         self.stopped = True
         self.queries = []
 
-    def get_patrol_obstacle_state(self, directions):
+    def get_patrol_obstacle_state(self, directions=None):
         self.queries.append(directions)
         return {"active": self.active, "fresh": self.fresh, "stopped": self.stopped,
                 "directions": ("front",) if self.active else ()}
@@ -33,7 +33,7 @@ class FakeGateway:
 
 def make_monitor(gateway):
     m = PatrolObstacleMonitor(
-        scanner_device="", backend_base_url="", job_id="j", execution_mode="real",
+        scanner_device="", backend_base_url="", job_id="j",
         path_id="p", waypoint={}, runtime_gateway=gateway,
         on_blocked=lambda: True,
     )

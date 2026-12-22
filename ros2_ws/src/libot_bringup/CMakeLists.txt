@@ -11,7 +11,6 @@ install(
 install(
   PROGRAMS
     scripts/manual_control.py
-    scripts/ground_truth_pose.py
     scripts/frontier_explorer.py
   DESTINATION lib/${PROJECT_NAME}
 )

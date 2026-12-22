@@ -92,10 +92,6 @@ class ScanStep(BaseStep):
         return result
 
     def _start_inventory_detection(self, context: RobotContext) -> None:
-        execution_mode = str(context.get("execution_mode") or "real").lower()
-        if execution_mode == "sim":
-            return
-
         shelf = context.get("selected_shelf") or context.get("current_shelf")
         if not isinstance(shelf, dict):
             return
@@ -136,19 +132,10 @@ class ScanStep(BaseStep):
 
     def _scan_once(self, context: RobotContext) -> Any:
         started_at = time.monotonic()
-        default_queue = "patrol_observation_queue" if self.sensor == "patrol_observation" else "scan_queue"
-        queue_key = str(self.config.get("queue_key", default_queue))
-        execution_mode = str(context.get("execution_mode") or "").lower()
-        context_value = context.pop_next(queue_key) if execution_mode == "sim" else None
-        if execution_mode != "sim" and self.sensor != "patrol_observation":
-            # Legacy one-step callers that do not name a runtime may inject an
-            # explicit test/manual value; dispatched jobs always set execution_mode.
-            context_value = context.get(self.context_key) if not execution_mode else None
-        if context_value is None and self.sensor == "patrol_observation":
-            context_value = context.get(self.context_key)
+        context_value = context.get(self.context_key)
         scan_result = self._from_context(context_value)
-        if scan_result is None and (execution_mode == "sim" or self.sensor == "patrol_observation"):
-            scan_result = {"status": "timeout", "value": None, "source": "simulated" if execution_mode == "sim" else self.sensor}
+        if scan_result is None and self.sensor == "patrol_observation":
+            scan_result = {"status": "timeout", "value": None, "source": self.sensor}
         if scan_result is None:
             scan_result = self.scanner.scan(
                 self.timeout_sec,
@@ -319,7 +306,6 @@ class ScanStep(BaseStep):
         started_at = time.monotonic()
         self._active_context = context
         new_contract = bool(context.metadata.get("inventory_local_scope")) or isinstance(context.get("selected_shelf"), dict)
-        execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").lower()
         shelf = context.get("selected_shelf") if new_contract else context.get("current_shelf")
         if new_contract:
             context.set("scanned_items", None)
@@ -376,7 +362,7 @@ class ScanStep(BaseStep):
         dataset_dir = str(
             self.config.get("dataset_dir")
             or os.getenv("LIBOT_DATASET_DIR")
-            or "/home/admin/Libbot/dataset_books"
+            or (Path.home() / "Libbot" / "dataset_books")
         )
         save_dataset = bool(
             self.config.get("save_dataset_photos", os.getenv("LIBOT_SAVE_DATASET_PHOTOS", "0") == "1")
@@ -386,24 +372,6 @@ class ScanStep(BaseStep):
         inspection_errors: list[str] = []
 
         def _inspect_frame(seg_number: int) -> Dict[str, Any]:
-            if new_contract and execution_mode == "sim":
-                fixture = context.pop_next("scan_queue")
-                if fixture is None:
-                    shelf_fixtures = context.get("simulation_shelf_items")
-                    if isinstance(shelf_fixtures, dict) and str(shelf.get("shelf_id")) in shelf_fixtures:
-                        fixture = shelf_fixtures[str(shelf.get("shelf_id"))]
-                if fixture is None:
-                    return {"status": "error", "message": "No simulated camera frame is available."}
-                if isinstance(fixture, dict):
-                    if str(fixture.get("status", "ok")).lower() not in {"ok", "scanned"}:
-                        return {"status": "error", "message": fixture.get("message") or "Simulated camera failed."}
-                    fixture = fixture.get("books", fixture.get("scanned_items", fixture.get("items")))
-                if not isinstance(fixture, list):
-                    return {"status": "error", "message": "Invalid simulated camera frame."}
-                books = [{"qr_code": book, "level_number": 1} if isinstance(book, str) else book for book in fixture]
-                if not all(isinstance(book, dict) for book in books):
-                    return {"status": "error", "message": "Invalid simulated book observation."}
-                return {"status": "ok", "books": books}
             options = {"save_raw_dir": dataset_dir if save_dataset else None,
                        "file_prefix": f"{shelf_code}_seg{seg_number}"}
             if new_contract:
@@ -419,7 +387,7 @@ class ScanStep(BaseStep):
                 if new_contract:
                     inspection_errors.append(str(inspection.get("message") or "Camera inspection failed."))
                 return
-            if new_contract and execution_mode != "sim":
+            if new_contract:
                 tiers = inspection.get("tiers")
                 if not isinstance(tiers, dict) or (
                     tiers.get("coverage_complete") is not True
@@ -676,33 +644,18 @@ class ScanStep(BaseStep):
         vision_mode = str(os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or "local").strip().lower()
         if vision_mode == "remote":
             return self._inspect_remote_frame(timeout_sec=timeout_sec, with_overlay=with_overlay)
+        from hardware.imx500_client import send_imx500_command
+
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
-        parsed = urlparse(device)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 9011
-        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
+        req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": with_overlay}
+        if save_raw_dir:
+            req_payload["save_raw_dir"] = save_raw_dir
+            req_payload["file_prefix"] = file_prefix
         try:
-            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
-                req_payload: Dict[str, Any] = {"command": "inspect_shelf", "with_overlay": with_overlay}
-                if save_raw_dir:
-                    req_payload["save_raw_dir"] = save_raw_dir
-                    req_payload["file_prefix"] = file_prefix
-                conn.sendall(json.dumps(req_payload).encode("utf-8") + b"\n")
-                chunks: list[bytes] = []
-                while True:
-                    remaining = deadline - time.monotonic() if deadline is not None else 12.0
-                    if remaining <= 0:
-                        return {"status": "error", "message": "Shelf scan timed out."}
-                    conn.settimeout(min(12.0, remaining))
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
-                        break
-            raw = b"".join(chunks).decode("utf-8").strip()
-            data = json.loads(raw) if raw else {}
+            data = send_imx500_command(device, req_payload, timeout_sec=timeout_sec)
             return data if isinstance(data, dict) else {"status": "error"}
+        except TimeoutError:
+            return {"status": "error", "message": "Shelf scan timed out."}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
@@ -721,28 +674,11 @@ class ScanStep(BaseStep):
         if not base_url:
             return {"status": "error", "message": "backend_base_url is required for remote inventory vision."}
 
+        from hardware.imx500_client import send_imx500_command
+
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
-        parsed = urlparse(device)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 9011
-        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
         try:
-            with socket.create_connection((host, port), timeout=min(5.0, timeout_sec) if timeout_sec is not None else 5.0) as conn:
-                conn.sendall(json.dumps({"command": "capture"}).encode("utf-8") + b"\n")
-                chunks: list[bytes] = []
-                while True:
-                    remaining = deadline - time.monotonic() if deadline is not None else 8.0
-                    if remaining <= 0:
-                        return {"status": "error", "message": "Camera capture timed out."}
-                    conn.settimeout(min(8.0, remaining))
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
-                        break
-            raw = b"".join(chunks).decode("utf-8").strip()
-            capture = json.loads(raw) if raw else {}
+            capture = send_imx500_command(device, {"command": "capture"}, timeout_sec=timeout_sec)
             image_base64 = capture.get("image_base64") if isinstance(capture, dict) else None
             if not image_base64:
                 return {"status": "error", "message": str(capture.get("message") if isinstance(capture, dict) else "Camera capture failed.")}
@@ -788,7 +724,6 @@ class ScanStep(BaseStep):
         max_tilt = max((abs(float(b.get("tilt_angle_deg", 0.0))) for b in tilted_books), default=0.0)
         body = {
             "jobId": str(context.get("job_id") or ""),
-            "execution_mode": str(context.get("execution_mode") or "real"),
             "shelfId": str(shelf.get("shelf_id") or ""),
             "shelfCode": str(shelf.get("shelf_code") or shelf.get("shelf_name") or ""),
             "observationId": str(uuid.uuid4()),
@@ -798,9 +733,18 @@ class ScanStep(BaseStep):
             "missingQrCount": len(missing_qr_books),
         }
         try:
-            mqtt_transport.request_http("POST", f"{base_url}/api/workflow-data/inventory/evidence", body, timeout=10.0)
-        except Exception:
-            pass
+            req = urllib_request.Request(
+                f"{base_url}/api/workflow-data/inventory/evidence",
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            if hasattr(mqtt_transport, "media_access_token"):
+                req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
+            with urllib_request.urlopen(req, timeout=10.0):
+                pass
+        except Exception as exc:
+            logger.warning("Failed to upload inventory evidence to backend: %s", exc)
 
     def _report_sweep_progress(
         self,
@@ -815,9 +759,8 @@ class ScanStep(BaseStep):
             return
         body = {
             "jobId": job_id,
-            "execution_mode": str(context.get("execution_mode") or "real"),
             "status": "RUNNING",
-            "currentStepId": str(self.config.get("id") or "I50"),
+            "stepId": str(self.config.get("id") or "I50"),
             "stepName": str(self.name or "SWEEP_AND_SCAN_SHELF"),
             "stepType": "SCAN",
             "result": {
@@ -828,5 +771,5 @@ class ScanStep(BaseStep):
         }
         try:
             mqtt_transport.publish_event("job.execution.state", body, timeout=5.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to publish inventory sweep progress: %s", exc)

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import ssl
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional
 from urllib import parse
 
 import paho.mqtt.client as mqtt
+
+logger = logging.getLogger(__name__)
 
 
 class RobotMqttError(OSError):
@@ -22,21 +25,23 @@ class RobotMqttTransport:
 
     ROOT = "libot/v1"
 
-    def __init__(self, settings: Dict[str, Any], execution_mode: str):
+    def __init__(self, settings: Dict[str, Any], device_identity: Any = None):
         mqtt_settings = settings.get("mqtt", {}) if isinstance(settings.get("mqtt"), dict) else {}
-        self.execution_mode = execution_mode.strip().lower()
-        if self.execution_mode not in {"real", "sim"}:
-            raise ValueError("MQTT runtime id must be 'real' or 'sim'.")
-        self.host = os.getenv("LIBOT_MQTT_HOST", str(mqtt_settings.get("host", "127.0.0.1")))
-        self.port = int(os.getenv("LIBOT_MQTT_PORT", mqtt_settings.get("port", 8883)))
-        self.username = os.getenv("LIBOT_MQTT_USERNAME", str(mqtt_settings.get("username", "")))
-        self.password = os.getenv("LIBOT_MQTT_PASSWORD", str(mqtt_settings.get("password", "")))
-        self.use_tls = self._bool_env("LIBOT_MQTT_TLS", mqtt_settings.get("use_tls", True))
+        self.device_identity = device_identity
+        self.robot_id: Optional[str] = getattr(device_identity, "robot_id", None) if device_identity is not None else None
+        if not self.robot_id:
+            raise ValueError("RobotMqttTransport requires device_identity with a valid robot_id.")
+        self.host = str(device_identity.broker_host)
+        self.port = int(device_identity.broker_port)
+        self.username = str(device_identity.robot_id)
+        self.password = str(device_identity.mqtt_secret)
+        self.use_tls = bool(device_identity.broker_use_tls)
         self.ca_cert = os.getenv("LIBOT_MQTT_CA_CERT", str(mqtt_settings.get("ca_cert", "")))
         self.keepalive = int(mqtt_settings.get("keepalive_seconds", 30))
+        client_id = f"libot-{self.robot_id}"
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=os.getenv("LIBOT_MQTT_CLIENT_ID", f"libot-{self.execution_mode}"),
+            client_id=client_id,
             protocol=mqtt.MQTTv311,
             clean_session=True,
         )
@@ -78,7 +83,7 @@ class RobotMqttTransport:
         self._started = False
         try:
             if self._client.is_connected():
-                self.publish_json(self._topic("robot/status"), {"status": "offline", "execution_mode": self.execution_mode}, qos=1, retain=True)
+                self.publish_json(self._topic("robot/status"), {"status": "offline"}, qos=1, retain=True)
                 self._client.disconnect()
         finally:
             self._client.loop_stop()
@@ -91,11 +96,6 @@ class RobotMqttTransport:
 
     def publish_map(self, occupancy_grid: Dict[str, Any]) -> None:
         self.publish_json(self._topic("robot/map"), self._envelope("map", occupancy_grid), qos=1)
-
-    def publish_camera_frame(self, jpeg_bytes: bytes) -> None:
-        if not self._ready.is_set() or not jpeg_bytes:
-            return
-        self._client.publish(self._topic("robot/camera"), jpeg_bytes, qos=0, retain=False)
 
     def request_operation(self, operation: str, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
         return self._request(operation, payload, timeout, "robot/rpc-request")
@@ -120,73 +120,67 @@ class RobotMqttTransport:
             self._media_token_expires = expires
             return self._media_token
 
+    _LEGACY_POST_RPC_OPERATIONS: Dict[str, str] = {
+        "/api/book-guidance/feedback": "books.feedback",
+        "/api/facility-guidance/feedback": "facilities.feedback",
+        "/api/workflow-data/inventory/scan": "inventory.scan",
+        "/api/workflow-data/inventory/reports": "inventory.report",
+        "/api/workflow-data/inventory/actions": "inventory.action",
+        "/api/workflow-data/inventory/visual-checks": "inventory.visual-check",
+        "/api/workflow-data/patrol/observations": "patrol.observation",
+        "/api/workflow-data/patrol/reports": "patrol.report",
+        "/api/workflow-data/patrol/actions": "patrol.action",
+    }
+    _LEGACY_SEARCH_RPC_OPERATIONS: Dict[str, str] = {
+        "/api/book-guidance/search": "books.search",
+        "/api/facility-guidance/search": "facilities.search",
+    }
+    _LEGACY_DETAIL_RPC_PREFIXES: tuple[tuple[str, str], ...] = (
+        ("/api/book-guidance/books/", "books.get"),
+        ("/api/facility-guidance/facilities/", "facilities.get"),
+    )
+
+    @classmethod
+    def _resolve_legacy_http_rpc(
+        cls,
+        method: str,
+        route: str,
+        query: Dict[str, list[str]],
+        body: Dict[str, Any],
+    ) -> tuple[str, Dict[str, Any]]:
+        if method == "POST":
+            if route in cls._LEGACY_POST_RPC_OPERATIONS:
+                return cls._LEGACY_POST_RPC_OPERATIONS[route], body
+            if route.endswith("/execution/events/state"):
+                return "job.execution.state", {"jobId": route.split("/")[-4], **body}
+            if route.endswith("/execution/completed"):
+                return "job.execution.completed", {"jobId": route.split("/")[-3], **body}
+        elif method == "GET":
+            if route in cls._LEGACY_SEARCH_RPC_OPERATIONS:
+                return cls._LEGACY_SEARCH_RPC_OPERATIONS[route], {
+                    "query": query.get("query", [""])[0],
+                    "matchMode": query.get("matchMode", ["FUZZY"])[0],
+                }
+            if route.startswith("/api/maps/"):
+                parts = route.split("/")
+                if len(parts) == 4:
+                    return "maps.get", {"id": parts[3]}
+                if len(parts) == 5 and parts[4] in {"zones", "endpoints"}:
+                    return f"maps.{parts[4]}", {"id": parts[3]}
+            for prefix, operation in cls._LEGACY_DETAIL_RPC_PREFIXES:
+                if route.startswith(prefix):
+                    return operation, {"id": route.rsplit("/", 1)[-1]}
+
+        raise RobotMqttError(f"Robot MQTT RPC does not allow {method} {route}.")
+
     def request_http(self, method: str, url: str, body: Any = None, timeout: float = 10.0) -> Any:
         """Translate known legacy robot API routes into named MQTT RPC operations."""
         parsed = parse.urlsplit(url)
         route = parsed.path.rstrip("/")
         query = parse.parse_qs(parsed.query)
         payload: Dict[str, Any] = body if isinstance(body, dict) else {}
-        operation: Optional[str] = None
-        normalized_method = method.upper()
-
-        if route == "/api/robot-runtimes/real/maps/latest" and normalized_method == "GET":
-            operation = "maps.latest"
-        elif route.startswith("/api/maps/"):
-            parts = route.split("/")
-            if len(parts) == 4 and normalized_method == "GET":
-                operation, payload = "maps.get", {"id": parts[3]}
-            elif len(parts) == 5 and normalized_method == "GET" and parts[4] in {"zones", "endpoints"}:
-                operation, payload = f"maps.{parts[4]}", {"id": parts[3]}
-        elif route == "/api/book-guidance/search" and normalized_method == "GET":
-            operation, payload = "books.search", {
-                "query": query.get("query", [""])[0],
-                "matchMode": query.get("matchMode", ["FUZZY"])[0],
-            }
-        elif route.startswith("/api/book-guidance/books/") and normalized_method == "GET":
-            operation, payload = "books.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route == "/api/book-guidance/feedback" and normalized_method == "POST":
-            operation = "books.feedback"
-        elif route == "/api/facility-guidance/search" and normalized_method == "GET":
-            operation, payload = "facilities.search", {
-                "query": query.get("query", [""])[0],
-                "matchMode": query.get("matchMode", ["FUZZY"])[0],
-            }
-        elif route.startswith("/api/facility-guidance/facilities/") and normalized_method == "GET":
-            operation, payload = "facilities.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route == "/api/facility-guidance/feedback" and normalized_method == "POST":
-            operation = "facilities.feedback"
-        elif route.startswith("/api/workflow-data/simulation/books/search") and normalized_method == "GET":
-            operation, payload = "simulation.books.search", {"query": query.get("query", [""])[0]}
-        elif route.startswith("/api/workflow-data/simulation/books/") and normalized_method == "GET":
-            operation, payload = "simulation.books.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route.startswith("/api/workflow-data/simulation/facilities/search") and normalized_method == "GET":
-            operation, payload = "simulation.facilities.search", {"query": query.get("query", [""])[0]}
-        elif route.startswith("/api/workflow-data/simulation/facilities/") and normalized_method == "GET":
-            operation, payload = "simulation.facilities.get", {"id": route.rsplit("/", 1)[-1]}
-        elif route == "/api/workflow-data/inventory/scan" and normalized_method == "POST":
-            operation = "inventory.scan"
-        elif route == "/api/workflow-data/inventory/reports" and normalized_method == "POST":
-            operation = "inventory.report"
-        elif route == "/api/workflow-data/inventory/actions" and normalized_method == "POST":
-            operation = "inventory.action"
-        elif route == "/api/workflow-data/inventory/visual-checks" and normalized_method == "POST":
-            operation = "inventory.visual-check"
-        elif route == "/api/workflow-data/patrol/observations" and normalized_method == "POST":
-            operation = "patrol.observation"
-        elif route == "/api/workflow-data/patrol/reports" and normalized_method == "POST":
-            operation = "patrol.report"
-        elif route == "/api/workflow-data/patrol/actions" and normalized_method == "POST":
-            operation = "patrol.action"
-        elif route == "/api/workflow-data/patrol/captures/simulation" and normalized_method == "POST":
-            operation = "patrol.capture-simulation"
-        elif route.endswith("/execution/events/state") and normalized_method == "POST":
-            operation, payload = "job.execution.state", {"jobId": route.split("/")[-4], **payload}
-        elif route.endswith("/execution/completed") and normalized_method == "POST":
-            operation, payload = "job.execution.completed", {"jobId": route.split("/")[-3], **payload}
-
-        if not operation:
-            raise RobotMqttError(f"Robot MQTT RPC does not allow {normalized_method} {route}.")
-        return self.request_operation(operation, payload, timeout)
+        operation, resolved_payload = self._resolve_legacy_http_rpc(method.upper(), route, query, payload)
+        return self.request_operation(operation, resolved_payload, timeout)
 
     def publish_json(self, topic: str, payload: Dict[str, Any], qos: int = 1, retain: bool = False) -> None:
         if not self._ready.is_set():
@@ -223,7 +217,7 @@ class RobotMqttTransport:
         client.subscribe(self._topic("backend/command"), qos=1)
         client.subscribe(self._topic("backend/rpc-reply"), qos=1)
         self._ready.set()
-        self.publish_json(self._topic("robot/status"), {"status": "online", "execution_mode": self.execution_mode}, qos=1, retain=True)
+        self.publish_json(self._topic("robot/status"), {"status": "online"}, qos=1, retain=True)
 
     def _on_disconnect(self, client: mqtt.Client, userdata: Any, disconnect_flags: Any, reason_code: Any, properties: Any) -> None:
         self._ready.clear()
@@ -231,8 +225,6 @@ class RobotMqttTransport:
     def _on_message(self, client: mqtt.Client, userdata: Any, message: mqtt.MQTTMessage) -> None:
         try:
             envelope = json.loads(message.payload.decode("utf-8"))
-            if envelope.get("execution_mode") != self.execution_mode:
-                return
             if message.topic == self._topic("backend/rpc-reply"):
                 correlation_id = str(envelope.get("correlationId") or "")
                 with self._lock:
@@ -242,7 +234,12 @@ class RobotMqttTransport:
                     pending["event"].set()
             elif message.topic == self._topic("backend/command"):
                 threading.Thread(target=self._handle_command, args=(envelope,), daemon=True).start()
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Ignoring malformed MQTT payload on topic %s: %s",
+                getattr(message, "topic", "<unknown>"),
+                exc,
+            )
             return
 
     def _handle_command(self, envelope: Dict[str, Any]) -> None:
@@ -260,18 +257,21 @@ class RobotMqttTransport:
             self._inflight_commands.add(correlation_id)
 
         try:
-            expires = envelope.get("expiresAtUtc")
-            if expires and datetime.fromisoformat(str(expires).replace("Z", "+00:00")) < datetime.now(timezone.utc):
+            is_expired = self._is_command_expired(envelope)
+
+            if is_expired:
                 result: Any = {"status": "error", "message": "Command expired before execution."}
             elif self._command_handler is None:
                 result = {"status": "error", "message": "No robot command handler is configured."}
             else:
-                result = self._command_handler(envelope.get("payload"))
+                payload = envelope.get("payload")
+                if envelope.get("command") and isinstance(payload, dict) and "command" not in payload:
+                    payload = {**payload, "command": envelope.get("command")}
+                result = self._command_handler(payload)
             succeeded = isinstance(result, dict) and str(result.get("status", "")).lower() in {"ok", "accepted"}
             reply = {
                 "messageId": uuid.uuid4().hex,
                 "correlationId": correlation_id,
-                "execution_mode": self.execution_mode,
                 "operation": envelope.get("operation", "command"),
                 "sentAtUtc": datetime.now(timezone.utc).isoformat(),
                 "success": succeeded,
@@ -287,7 +287,6 @@ class RobotMqttTransport:
             self._publish_command_reply({
                 "messageId": uuid.uuid4().hex,
                 "correlationId": correlation_id,
-                "execution_mode": self.execution_mode,
                 "operation": envelope.get("operation", "command"),
                 "sentAtUtc": datetime.now(timezone.utc).isoformat(),
                 "success": False,
@@ -296,6 +295,33 @@ class RobotMqttTransport:
         finally:
             with self._lock:
                 self._inflight_commands.discard(correlation_id)
+
+    @staticmethod
+    def _is_command_expired(envelope: Dict[str, Any]) -> bool:
+        now = datetime.now(timezone.utc)
+        expires = envelope.get("expiresAtUtc")
+        if expires:
+            try:
+                return datetime.fromisoformat(str(expires).replace("Z", "+00:00")) < now
+            except ValueError:
+                pass
+
+        ttl_seconds = envelope.get("ttl_seconds")
+        if ttl_seconds is not None:
+            try:
+                ttl = float(ttl_seconds)
+            except (TypeError, ValueError):
+                return False
+            if ttl <= 0:
+                return True
+            sent_at = envelope.get("sentAtUtc")
+            if sent_at:
+                try:
+                    sent_dt = datetime.fromisoformat(str(sent_at).replace("Z", "+00:00"))
+                    return sent_dt + timedelta(seconds=ttl) < now
+                except ValueError:
+                    return False
+        return False
 
     def _publish_command_reply(self, reply: Dict[str, Any]) -> None:
         try:
@@ -306,7 +332,7 @@ class RobotMqttTransport:
     def _envelope(self, operation: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "messageId": uuid.uuid4().hex,
-            "execution_mode": self.execution_mode,
+            "robot_id": self.robot_id,
             "operation": operation,
             "sentAtUtc": datetime.now(timezone.utc).isoformat(),
             "payload": payload,
@@ -314,13 +340,13 @@ class RobotMqttTransport:
 
     def _status_payload(self, status: str) -> str:
         return json.dumps(
-            {"status": status, "execution_mode": self.execution_mode},
+            {"status": status},
             separators=(",", ":"),
             ensure_ascii=False,
         )
 
     def _topic(self, suffix: str) -> str:
-        return f"{self.ROOT}/{self.execution_mode}/{suffix}"
+        return f"{self.ROOT}/robots/{self.robot_id}/{suffix}"
 
     @staticmethod
     def _bool_env(name: str, default: Any) -> bool:
