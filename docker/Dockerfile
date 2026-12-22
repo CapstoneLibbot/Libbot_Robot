@@ -30,6 +30,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     python3-tk \
     espeak-ng \
     alsa-utils \
+    ffmpeg \
     python3-pip \
     git \
     curl \
