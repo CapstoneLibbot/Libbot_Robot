@@ -285,6 +285,7 @@ global_costmap:
         plugin: nav2_costmap_2d::SpeedFilter
         enabled: true
         filter_info_topic: /speed_costmap_filter_info
+        speed_limit_topic: /speed_limit
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
