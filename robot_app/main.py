@@ -49,7 +49,12 @@ def apply_device_config(
         if "book_detect_conf_threshold" in effective:
             runtime_gateway.book_detect_conf_threshold = float(effective["book_detect_conf_threshold"])
         if "shelf_clearance_m" in effective:
-            runtime_gateway.shelf_clearance_m = float(effective["shelf_clearance_m"])
+            clearance = float(effective["shelf_clearance_m"])
+            runtime_gateway.shelf_clearance_m = clearance
+            hardware_cfg = workflow.settings.setdefault("hardware", {})
+            inv_scan = hardware_cfg.setdefault("inventory_scan", {})
+            if isinstance(inv_scan, dict):
+                inv_scan["shelf_clearance_m"] = clearance
 
     capabilities = config.get("capabilities") or {}
     if isinstance(capabilities, dict):

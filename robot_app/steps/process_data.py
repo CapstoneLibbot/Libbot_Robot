@@ -37,7 +37,6 @@ class ProcessDataStep(BaseStep):
 
     def execute(self, context: RobotContext) -> Any:
         payload = self.resolve(context, self.payload)
-        execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").strip().lower()
         base_url = self._resolve_backend_base_url(context)
         action_metadata: Dict[str, Any] = {}
         try:
@@ -46,21 +45,20 @@ class ProcessDataStep(BaseStep):
                     self.operation,
                     payload if isinstance(payload, dict) else {},
                     context,
-                    execution_mode,
                     base_url,
                 )
                 context.set("processed_data", inventory_result)
                 return inventory_result
 
             if self.operation in self._PATROL_ACTIONS:
-                data, action_metadata = self._execute_patrol_action(payload, execution_mode, base_url, context)
+                data, action_metadata = self._execute_patrol_action(payload, base_url, context)
             elif self.operation in {"IDENTITY", ""}:
                 data = payload
             else:
                 handler_name = self._OPERATION_HANDLERS.get(self.operation)
                 if not handler_name:
                     return self._error(f"Unsupported PROCESS_DATA action: {self.operation}")
-                data = getattr(self, handler_name)(payload, execution_mode, base_url, context)
+                data = getattr(self, handler_name)(payload, base_url, context)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return self._error(str(exc))
 
@@ -84,12 +82,12 @@ class ProcessDataStep(BaseStep):
         "FINALIZE_PATROL": "_op_finalize_patrol",
     }
 
-    def _op_search_book(self, payload: Any, _mode: str, base_url: str, _ctx: RobotContext) -> Any:
+    def _op_search_book(self, payload: Any, base_url: str, _ctx: RobotContext) -> Any:
         self._require_base_url(base_url)
         query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
         return self._json_request(f"{base_url}/api/book-guidance/search?{query}")
 
-    def _op_get_book_detail(self, payload: Any, _mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_get_book_detail(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         book_id = parse.quote(str(payload.get("book_id", "")), safe="")
         data = self._json_request(f"{base_url}/api/book-guidance/books/{book_id}")
@@ -121,7 +119,7 @@ class ProcessDataStep(BaseStep):
             raise ValueError("The selected book copy has an invalid navigation endpoint.")
         return {**dict(data), "location": location, "selectedBookItem": selected_item}
 
-    def _op_save_rating(self, payload: Any, _mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_save_rating(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         return self._json_request(
             f"{base_url}/api/book-guidance/feedback",
@@ -129,17 +127,17 @@ class ProcessDataStep(BaseStep):
             body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
         )
 
-    def _op_search_facility(self, payload: Any, _mode: str, base_url: str, _ctx: RobotContext) -> Any:
+    def _op_search_facility(self, payload: Any, base_url: str, _ctx: RobotContext) -> Any:
         self._require_base_url(base_url)
         query = parse.urlencode({"query": payload.get("query", ""), "matchMode": payload.get("match_mode", "FUZZY")})
         return self._json_request(f"{base_url}/api/facility-guidance/search?{query}")
 
-    def _op_get_facility_detail(self, payload: Any, _mode: str, base_url: str, _ctx: RobotContext) -> Any:
+    def _op_get_facility_detail(self, payload: Any, base_url: str, _ctx: RobotContext) -> Any:
         self._require_base_url(base_url)
         facility_id = parse.quote(str(payload.get("facility_id", "")), safe="")
         return self._json_request(f"{base_url}/api/facility-guidance/facilities/{facility_id}")
 
-    def _op_save_facility_rating(self, payload: Any, _mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_save_facility_rating(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         return self._json_request(
             f"{base_url}/api/facility-guidance/feedback",
@@ -147,34 +145,32 @@ class ProcessDataStep(BaseStep):
             body={"jobId": payload.get("job_id") or context.get("job_id"), "rating": int(payload.get("rating"))},
         )
 
-    def _op_record_inventory(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_record_inventory(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         return self._json_request(
             f"{base_url}/api/workflow-data/inventory/scan",
             method="POST",
             body={
                 "jobId": payload.get("job_id") or context.get("job_id"),
-                "execution_mode": execution_mode,
                 "barcode": payload.get("barcode"),
                 "shelfCode": payload.get("shelf_code"),
             },
         )
 
-    def _op_finalize_inventory(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_finalize_inventory(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         return self._json_request(
             f"{base_url}/api/workflow-data/inventory/reports",
             method="POST",
             body={
                 "jobId": payload.get("job_id") or context.get("job_id"),
-                "execution_mode": execution_mode,
                 "shelfCode": payload.get("shelf_code"),
                 "scopeType": payload.get("scope_type", "SHELF"),
                 "reportType": payload.get("report_type", "INVENTORY"),
             },
         )
 
-    def _op_advance_patrol_endpoint(self, payload: Any, _mode: str, _base_url: str, context: RobotContext) -> Dict[str, Any]:
+    def _op_advance_patrol_endpoint(self, payload: Any, _base_url: str, context: RobotContext) -> Dict[str, Any]:
         endpoints = payload.get("target_endpoints") if isinstance(payload, dict) else None
         if not isinstance(endpoints, list) or not endpoints:
             raise ValueError("target_endpoints must be a non-empty list.")
@@ -193,7 +189,7 @@ class ProcessDataStep(BaseStep):
             "has_next": index < len(endpoints),
         }
 
-    def _op_advance_inventory_scope(self, payload: Any, _mode: str, _base_url: str, context: RobotContext) -> Dict[str, Any]:
+    def _op_advance_inventory_scope(self, payload: Any, _base_url: str, context: RobotContext) -> Dict[str, Any]:
         shelves = payload.get("shelves") if isinstance(payload, dict) else None
         mapping = self.config.get("output_mapping") or {}
         legacy_mapping = isinstance(mapping, dict) and "data.current_shelf" in mapping
@@ -225,33 +221,30 @@ class ProcessDataStep(BaseStep):
             "remaining_count": max(0, len(shelves) - next_idx),
         }
 
-    def _op_record_patrol_observation(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_record_patrol_observation(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         return self._json_request(
             f"{base_url}/api/workflow-data/patrol/observations",
             method="POST",
             body={
                 "jobId": payload.get("job_id") or context.get("job_id"),
-                "execution_mode": execution_mode,
                 "observation": payload.get("observation"),
             },
         )
 
-    def _op_finalize_patrol(self, payload: Any, execution_mode: str, base_url: str, context: RobotContext) -> Any:
+    def _op_finalize_patrol(self, payload: Any, base_url: str, context: RobotContext) -> Any:
         self._require_base_url(base_url)
         return self._json_request(
             f"{base_url}/api/workflow-data/patrol/reports",
             method="POST",
             body={
                 "jobId": payload.get("job_id") or context.get("job_id"),
-                "execution_mode": execution_mode,
             },
         )
 
     def _execute_patrol_action(
         self,
         payload: Any,
-        execution_mode: str,
         base_url: str,
         context: RobotContext,
     ) -> tuple[Any, Dict[str, Any]]:
@@ -268,7 +261,6 @@ class ProcessDataStep(BaseStep):
             method="POST",
             body={
                 "jobId": action_payload.get("job_id") or context.get("job_id"),
-                "execution_mode": execution_mode,
                 "action": self.operation,
                 "payload": action_payload,
                 "idempotencyKey": self._idempotency_key(action_payload, context),
@@ -286,7 +278,6 @@ class ProcessDataStep(BaseStep):
     def _capture_patrol_endpoint(
         self,
         payload: Any,
-        execution_mode: str,
         base_url: str,
         context: RobotContext,
     ) -> Dict[str, Any]:
@@ -321,7 +312,7 @@ class ProcessDataStep(BaseStep):
             message = str(move_status or "Robot did not reach the endpoint.")
 
         uploader = PatrolEvidenceUploader(
-            base_url, job_id, execution_mode, timeout_sec=self.timeout_sec,
+            base_url, job_id, timeout_sec=self.timeout_sec,
             media_token_provider=(self.mqtt_transport.media_access_token if self.mqtt_transport is not None else None),
         )
         upload = uploader.upload_and_record(
@@ -376,7 +367,7 @@ class ProcessDataStep(BaseStep):
 
     def _resolve_backend_base_url(self, context: RobotContext) -> str:
         # The API request host may be `localhost`, which refers to the robot
-        # container when the simulation runs in Docker. Prefer the URL configured
+        # Prefer the URL configured for the runtime.
         # for robot-to-backend traffic, then fall back to the workflow context.
         for candidate in (
             self.backend_base_url,

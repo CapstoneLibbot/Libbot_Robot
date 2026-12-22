@@ -24,7 +24,6 @@ class PatrolObstacleMonitor:
         scanner_device: str,
         backend_base_url: str,
         job_id: str,
-        execution_mode: str,
         path_id: str,
         waypoint: Any,
         runtime_gateway: Any,
@@ -35,7 +34,7 @@ class PatrolObstacleMonitor:
     ) -> None:
         self.scanner = BarcodeScanner({"device": scanner_device})
         self.uploader = PatrolEvidenceUploader(
-            backend_base_url, job_id, execution_mode, timeout_sec=55.0,
+            backend_base_url, job_id, timeout_sec=55.0,
             media_token_provider=media_token_provider,
         )
         self.job_id = job_id
@@ -65,7 +64,7 @@ class PatrolObstacleMonitor:
         # Finish the stop-and-evidence phase before a canceled goal is retried.
         self._stop.set()
         if self._thread is not None:
-            self._thread.join()
+            self._thread.join(timeout=5.0)
         if not self._saw_ready and not self.last_error and not self._abort.is_set():
             self.last_error = self._last_unavailable_reason or "LiDAR obstacle monitoring did not become ready."
 

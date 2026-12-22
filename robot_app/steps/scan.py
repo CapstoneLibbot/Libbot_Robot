@@ -92,10 +92,6 @@ class ScanStep(BaseStep):
         return result
 
     def _start_inventory_detection(self, context: RobotContext) -> None:
-        execution_mode = str(context.get("execution_mode") or "real").lower()
-        if execution_mode == "sim":
-            return
-
         shelf = context.get("selected_shelf") or context.get("current_shelf")
         if not isinstance(shelf, dict):
             return
@@ -136,19 +132,10 @@ class ScanStep(BaseStep):
 
     def _scan_once(self, context: RobotContext) -> Any:
         started_at = time.monotonic()
-        default_queue = "patrol_observation_queue" if self.sensor == "patrol_observation" else "scan_queue"
-        queue_key = str(self.config.get("queue_key", default_queue))
-        execution_mode = str(context.get("execution_mode") or "").lower()
-        context_value = context.pop_next(queue_key) if execution_mode == "sim" else None
-        if execution_mode != "sim" and self.sensor != "patrol_observation":
-            # Legacy one-step callers that do not name a runtime may inject an
-            # explicit test/manual value; dispatched jobs always set execution_mode.
-            context_value = context.get(self.context_key) if not execution_mode else None
-        if context_value is None and self.sensor == "patrol_observation":
-            context_value = context.get(self.context_key)
+        context_value = context.get(self.context_key)
         scan_result = self._from_context(context_value)
-        if scan_result is None and (execution_mode == "sim" or self.sensor == "patrol_observation"):
-            scan_result = {"status": "timeout", "value": None, "source": "simulated" if execution_mode == "sim" else self.sensor}
+        if scan_result is None and self.sensor == "patrol_observation":
+            scan_result = {"status": "timeout", "value": None, "source": self.sensor}
         if scan_result is None:
             scan_result = self.scanner.scan(
                 self.timeout_sec,
@@ -319,7 +306,6 @@ class ScanStep(BaseStep):
         started_at = time.monotonic()
         self._active_context = context
         new_contract = bool(context.metadata.get("inventory_local_scope")) or isinstance(context.get("selected_shelf"), dict)
-        execution_mode = str(context.get("execution_mode") or self.config.get("_execution_mode") or "real").lower()
         shelf = context.get("selected_shelf") if new_contract else context.get("current_shelf")
         if new_contract:
             context.set("scanned_items", None)
@@ -386,24 +372,6 @@ class ScanStep(BaseStep):
         inspection_errors: list[str] = []
 
         def _inspect_frame(seg_number: int) -> Dict[str, Any]:
-            if new_contract and execution_mode == "sim":
-                fixture = context.pop_next("scan_queue")
-                if fixture is None:
-                    shelf_fixtures = context.get("simulation_shelf_items")
-                    if isinstance(shelf_fixtures, dict) and str(shelf.get("shelf_id")) in shelf_fixtures:
-                        fixture = shelf_fixtures[str(shelf.get("shelf_id"))]
-                if fixture is None:
-                    return {"status": "error", "message": "No simulated camera frame is available."}
-                if isinstance(fixture, dict):
-                    if str(fixture.get("status", "ok")).lower() not in {"ok", "scanned"}:
-                        return {"status": "error", "message": fixture.get("message") or "Simulated camera failed."}
-                    fixture = fixture.get("books", fixture.get("scanned_items", fixture.get("items")))
-                if not isinstance(fixture, list):
-                    return {"status": "error", "message": "Invalid simulated camera frame."}
-                books = [{"qr_code": book, "level_number": 1} if isinstance(book, str) else book for book in fixture]
-                if not all(isinstance(book, dict) for book in books):
-                    return {"status": "error", "message": "Invalid simulated book observation."}
-                return {"status": "ok", "books": books}
             options = {"save_raw_dir": dataset_dir if save_dataset else None,
                        "file_prefix": f"{shelf_code}_seg{seg_number}"}
             if new_contract:
@@ -419,7 +387,7 @@ class ScanStep(BaseStep):
                 if new_contract:
                     inspection_errors.append(str(inspection.get("message") or "Camera inspection failed."))
                 return
-            if new_contract and execution_mode != "sim":
+            if new_contract:
                 tiers = inspection.get("tiers")
                 if not isinstance(tiers, dict) or (
                     tiers.get("coverage_complete") is not True
@@ -756,7 +724,6 @@ class ScanStep(BaseStep):
         max_tilt = max((abs(float(b.get("tilt_angle_deg", 0.0))) for b in tilted_books), default=0.0)
         body = {
             "jobId": str(context.get("job_id") or ""),
-            "execution_mode": str(context.get("execution_mode") or "real"),
             "shelfId": str(shelf.get("shelf_id") or ""),
             "shelfCode": str(shelf.get("shelf_code") or shelf.get("shelf_name") or ""),
             "observationId": str(uuid.uuid4()),
@@ -792,7 +759,6 @@ class ScanStep(BaseStep):
             return
         body = {
             "jobId": job_id,
-            "execution_mode": str(context.get("execution_mode") or "real"),
             "status": "RUNNING",
             "stepId": str(self.config.get("id") or "I50"),
             "stepName": str(self.name or "SWEEP_AND_SCAN_SHELF"),

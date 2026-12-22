@@ -124,7 +124,6 @@ class CaptureImageStep(BaseStep):
                 uploader = PatrolEvidenceUploader(
                     base_url,
                     job_id,
-                    execution_mode,
                     media_token_provider=(mqtt_transport.media_access_token if mqtt_transport is not None else None),
                 )
                 evidence_id = str(uuid.uuid4())

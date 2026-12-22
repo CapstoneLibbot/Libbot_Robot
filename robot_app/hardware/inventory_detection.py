@@ -90,7 +90,6 @@ class InventoryDetectionReporter:
             try:
                 self._post("inventory/visual-checks", {
                     "jobId": self.job_id,
-                    "execution_mode": "real",
                     "shelfId": self.shelf_id,
                     "shelfCode": self.shelf_code,
                     "status": status,
@@ -126,7 +125,6 @@ class InventoryDetectionReporter:
 
                 payload = {
                     "jobId": self.job_id,
-                    "execution_mode": "real",
                     "shelfId": self.shelf_id,
                     "shelfCode": self.shelf_code,
                     "observationId": detection.get("observation_id"),

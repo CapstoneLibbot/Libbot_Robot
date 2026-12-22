@@ -453,7 +453,6 @@ class WorkflowEngine:
                 **execution,
                 "status": "cancelled" if cancelled_before_start else "running",
                 "job_id": job_id,
-                "execution_mode": execution.get("execution_mode") or self.context.get("execution_mode"),
                 "current_step": None,
                 "current_step_name": None,
                 "current_step_type": None,
@@ -534,7 +533,6 @@ class WorkflowEngine:
         if error is None:
             error = execution.get("last_error")
         body = {
-            "execution_mode": self.context.get("execution_mode") or execution.get("execution_mode"),
             "status": status,
             "stepId": execution.get("current_step"),
             "stepRunId": execution.get("current_step_run_id"),
@@ -691,8 +689,7 @@ class WorkflowEngine:
         allow_active_workflow: bool = False,
         require_robot_ui: bool = True,
     ) -> Dict[str, Any]:
-        execution_mode = "real"
-        checks: Dict[str, Any] = {"execution_mode": execution_mode}
+        checks: Dict[str, Any] = {}
         with self.lock:
             active_workflow = any(item.get("status") in {"accepted", "running"} for item in self.executions.values())
             if not allow_active_workflow and active_workflow:
@@ -703,6 +700,9 @@ class WorkflowEngine:
             return self._error("ROS/Nav2 runtime is unavailable.", "PREFLIGHT_FAILED", checks=checks)
         if getattr(self.runtime_gateway, "error", None):
             return self._error(str(self.runtime_gateway.error), "PREFLIGHT_FAILED", checks=checks)
+        if getattr(self.runtime_gateway, "localization_state", None) != "LOCALIZED":
+            return self._error("Robot must be LOCALIZED before running a workflow.", "PREFLIGHT_FAILED", checks=checks)
+        checks["localization"] = "LOCALIZED"
         try:
             if not self.runtime_gateway.navigation_ready(timeout_sec=2.0):
                 return self._error("Nav2 navigate_to_pose action server is unavailable.", "PREFLIGHT_FAILED", checks=checks)
@@ -710,17 +710,21 @@ class WorkflowEngine:
             return self._error(f"Nav2 preflight failed: {exc}", "PREFLIGHT_FAILED", checks=checks)
         checks["navigation"] = "ready"
 
-        if require_hardware and execution_mode == "real":
+        capabilities = getattr(self, "capabilities", None) or getattr(self.runtime_gateway, "capabilities", None) or {}
+        if require_hardware:
             hardware = self.settings.get("hardware", {})
-            scanner = hardware.get("scanner", {})
-            scanner_device = str(scanner.get("device", "")).lower()
-            if not scanner.get("enabled", False) or not scanner_device.startswith("imx500"):
-                return self._error("Physical workflow requires the configured IMX500 camera scanner.", "PREFLIGHT_FAILED", checks=checks)
-            from hardware.barcode_scanner import BarcodeScanner
-            scanner_check = BarcodeScanner(scanner).probe()
-            checks["scanner"] = scanner_check
-            if scanner_check.get("status") != "ready":
-                return self._error(scanner_check.get("message", "IMX500 camera is unavailable."), "PREFLIGHT_FAILED", checks=checks)
+            if capabilities.get("has_camera", True):
+                scanner = hardware.get("scanner", {})
+                scanner_device = str(scanner.get("device", "")).lower()
+                if not scanner.get("enabled", False) or not scanner_device.startswith("imx500"):
+                    return self._error("Physical workflow requires the configured IMX500 camera scanner.", "PREFLIGHT_FAILED", checks=checks)
+                from hardware.barcode_scanner import BarcodeScanner
+                scanner_check = BarcodeScanner(scanner).probe()
+                checks["scanner"] = scanner_check
+                if scanner_check.get("status") != "ready":
+                    return self._error(scanner_check.get("message", "IMX500 camera is unavailable."), "PREFLIGHT_FAILED", checks=checks)
+            else:
+                checks["scanner"] = "disabled_by_capability"
             if require_robot_ui:
                 ui = hardware.get("ui", {})
                 if not ui.get("enabled", False) or str(ui.get("driver", "tkinter")).lower() != "tkinter":
@@ -734,14 +738,10 @@ class WorkflowEngine:
                     return self._error(ui_check.get("message", "Touchscreen display is unavailable."), "PREFLIGHT_FAILED", checks=checks)
             else:
                 checks["display"] = "not_required_for_workflow"
-            speaker = hardware.get("speaker", {})
-            if not speaker.get("enabled", False) or not (shutil.which("espeak-ng") or shutil.which("espeak")):
-                return self._error("Physical workflow requires an enabled speaker and espeak-ng/espeak.", "PREFLIGHT_FAILED", checks=checks)
-            if os.name != "nt" and not os.path.exists("/dev/snd"):
-                return self._error("Physical workflow speaker device /dev/snd is unavailable.", "PREFLIGHT_FAILED", checks=checks)
-            checks["speaker"] = "ready"
-        else:
-            checks["sensors"] = "simulated"
+            if capabilities.get("has_speaker", True):
+                checks["speaker"] = "optional_non_blocking"
+            else:
+                checks["speaker"] = "disabled_by_capability"
         return {"status": "ok", "checks": checks}
 
     def _start_workflow(self, request: Dict[str, Any], allow_safe_queue: bool = False) -> Dict[str, Any]:
@@ -768,10 +768,8 @@ class WorkflowEngine:
         validation_error = self._validate_steps(steps)
         if validation_error:
             return self._error(validation_error, "INVALID_WORKFLOW")
-        execution_mode = str(getattr(self.mqtt_transport, "execution_mode", "") or "real").lower()
         runtime_context = {
             "backend_base_url": str(os.getenv("LIBOT_BACKEND_URL") or request.get("backend_base_url") or ""),
-            "execution_mode": execution_mode,
         }
         # Preserve charging behavior for workflows using the current step contract.
         if not workflow_type and any(str(step.get("type", "")).upper() == "NOTIFY"
@@ -801,7 +799,6 @@ class WorkflowEngine:
                 self.executions[job_id] = {
                     "status": "queued",
                     "job_id": job_id,
-                    "execution_mode": execution_mode,
                     "is_auto_charge": True,
                 }
                 queued = True
@@ -817,7 +814,6 @@ class WorkflowEngine:
                 self.executions[job_id] = {
                     "status": "accepted",
                     "job_id": job_id,
-                    "execution_mode": request.get("execution_mode", self.context.get("execution_mode")),
                     "workflow_type": workflow_type,
                     "assigned_book_id": None,
                     "current_step": None,
@@ -1147,11 +1143,16 @@ class WorkflowEngine:
         if step_type == "DISPLAY" and "ui" not in enriched:
             enriched["ui"] = hardware.get("ui", {})
 
-        if step_type == "NOTIFY" and "speaker" not in enriched:
-            enriched["speaker"] = hardware.get("speaker", {})
+        if step_type == "NOTIFY":
+            if "speaker" not in enriched:
+                enriched["speaker"] = hardware.get("speaker", {})
+            enriched["_capabilities"] = dict(
+                getattr(self, "capabilities", None)
+                or getattr(self.runtime_gateway, "capabilities", None)
+                or {}
+            )
 
         if step_type == "PROCESS_DATA":
-            enriched["_execution_mode"] = str(self.context.get("execution_mode") or "real").lower()
             backend = self.settings.get("backend", {})
             if backend.get("base_url"):
                 enriched.setdefault("backend_base_url", backend["base_url"])

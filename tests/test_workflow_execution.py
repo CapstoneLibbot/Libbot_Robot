@@ -280,39 +280,6 @@ def test_scan_step_keeps_timeout_as_failure_for_selected_book():
     assert context.get("scanned_code") is None
 
 
-def test_sim_search_uses_the_separate_fixture_endpoint(monkeypatch):
-    requested_urls = []
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def read(self):
-            return b'{"books": []}'
-
-    def fake_urlopen(url, **_kwargs):
-        requested_urls.append(getattr(url, "full_url", url))
-        return Response()
-
-    monkeypatch.setattr("steps.process_data.request.urlopen", fake_urlopen)
-    step = ProcessDataStep({
-        "type": "PROCESS_DATA",
-        "action": "SEARCH_BOOK",
-        "payload": {"query": "technology"},
-        "backend_base_url": "http://backend.local",
-    })
-
-    context = RobotContext()
-    context.set("execution_mode", "sim")
-    result = step.execute(context)
-
-    assert result["status"] == "processed"
-    assert "/api/workflow-data/simulation/books/search?" in requested_urls[0]
-
-
 def test_workflow_validation_rejects_unknown_transition_targets():
     engine = WorkflowEngine({"runtime": {"id": "sim"}})
 

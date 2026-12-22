@@ -9,6 +9,22 @@ from hardware.ui_controller import UIController
 from steps.base_step import BaseStep
 
 
+def extract_event_value(value: Any, preferred_key: Optional[str] = None) -> Any:
+    """Extract the primary payload value from a touch/interactive event dict."""
+    if not isinstance(value, dict):
+        return value
+    if preferred_key and preferred_key in value:
+        return value[preferred_key]
+    for key in (
+        "value", "action", "selectedBookId", "selected_book_id", "bookId", "book_id",
+        "facilityId", "facility_id", "selectedFacilityId", "selected_facility_id", "rating",
+        "observation",
+    ):
+        if key in value:
+            return value[key]
+    return value
+
+
 class WaitStep(BaseStep):
     """Step Type: WAIT"""
 
@@ -110,21 +126,6 @@ class WaitStep(BaseStep):
     def _event_value(self, value: Any) -> Any:
         return extract_event_value(value, preferred_key=self.result_variable)
 
-
-def extract_event_value(value: Any, preferred_key: Optional[str] = None) -> Any:
-    """Extract the primary payload value from a touch/interactive event dict."""
-    if not isinstance(value, dict):
-        return value
-    if preferred_key and preferred_key in value:
-        return value[preferred_key]
-    for key in (
-        "value", "action", "selectedBookId", "selected_book_id", "bookId", "book_id",
-        "facilityId", "facility_id", "selectedFacilityId", "selected_facility_id", "rating",
-        "observation",
-    ):
-        if key in value:
-            return value[key]
-    return value
 
     def _wait_for_context(self, context: RobotContext) -> str:
         remaining = max(self.timeout_sec, 0.0)
