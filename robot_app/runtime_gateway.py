@@ -104,6 +104,7 @@ class RobotRuntimeGateway:
         self._active_map_checksum: Optional[str] = None
         self._active_zones_checksum: Optional[str] = None
         self._camera_ffmpeg_process: Optional[subprocess.Popen[Any]] = None
+        self._camera_lock = threading.Lock()
         self.var_dir = Path(os.getenv("LIBOT_VAR_DIR", "/var/lib/libot")).resolve()
         self.maps_dir = Path(os.getenv("LIBOT_MAPS_DIR", str(self.var_dir / "maps"))).resolve()
         self.last_pose_path = self.var_dir / "last_pose.json"
@@ -540,67 +541,70 @@ class RobotRuntimeGateway:
         if capabilities.get("has_camera") is False:
             return self._failure("Camera is disabled by robot model capabilities.")
 
-        if self._camera_ffmpeg_process is not None and self._camera_ffmpeg_process.poll() is None:
-            return {"status": "accepted", "streaming": True, "protocol": "webrtc_mediamtx"}
+        with self._camera_lock:
+            if self._camera_ffmpeg_process is not None and self._camera_ffmpeg_process.poll() is None:
+                return {"status": "accepted", "streaming": True, "protocol": "webrtc_mediamtx"}
 
-        identity = self.device_identity
-        robot_id = getattr(identity, "robot_id", None) or getattr(self.mqtt_transport, "robot_id", None)
-        mqtt_secret = getattr(identity, "mqtt_secret", "") or ""
-        if not robot_id:
-            return self._failure("Robot identity is required for MediaMTX streaming.")
+            identity = self.device_identity
+            robot_id = getattr(identity, "robot_id", None) or getattr(self.mqtt_transport, "robot_id", None)
+            mqtt_secret = getattr(identity, "mqtt_secret", "") or ""
+            if not robot_id:
+                return self._failure("Robot identity is required for MediaMTX streaming.")
 
-        from urllib.parse import quote, urlparse
-        mediamtx_host = os.getenv("LIBOT_MEDIAMTX_HOST", "").strip()
-        if not mediamtx_host:
-            mediamtx_host = urlparse(self.backend_url).hostname or "127.0.0.1"
-        mediamtx_port = int(os.getenv("LIBOT_MEDIAMTX_RTSP_PORT", "8554"))
-        encoded_user = quote(str(robot_id), safe="")
-        encoded_secret = quote(str(mqtt_secret), safe="")
-        rtsp_url = f"rtsp://{encoded_user}:{encoded_secret}@{mediamtx_host}:{mediamtx_port}/robots/{encoded_user}"
+            from urllib.parse import quote, urlparse
+            mediamtx_host = os.getenv("LIBOT_MEDIAMTX_HOST", "").strip()
+            if not mediamtx_host:
+                mediamtx_host = urlparse(self.backend_url).hostname or "127.0.0.1"
+            mediamtx_port = int(os.getenv("LIBOT_MEDIAMTX_RTSP_PORT", "8554"))
+            encoded_user = quote(str(robot_id), safe="")
+            encoded_secret = quote(str(mqtt_secret), safe="")
+            rtsp_url = f"rtsp://{encoded_user}:{encoded_secret}@{mediamtx_host}:{mediamtx_port}/robots/{encoded_user}"
 
-        fps = max(10, min(int(payload.get("fps", 15)), 30))
-        snapshot_port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
-        stream_token = os.getenv("LIBOT_CAMERA_STREAM_TOKEN", "").strip()
-        input_source = os.getenv("LIBOT_CAMERA_V4L2_DEVICE", "").strip()
-        try:
-            if input_source:
-                cmd = [
-                    "ffmpeg", "-y", "-f", "v4l2", "-framerate", str(fps),
-                    "-video_size", "640x480", "-i", input_source,
-                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                    "-pix_fmt", "yuv420p", "-g", str(fps),
-                    "-b:v", "600k", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url,
-                ]
-            else:
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-fflags", "nobuffer", "-flags", "low_delay",
-                    "-analyzeduration", "500000", "-probesize", "500000",
-                    "-f", "mjpeg",
-                ]
-                if stream_token:
-                    cmd.extend(["-headers", f"Authorization: Bearer {stream_token}\r\n"])
-                cmd.extend([
-                    "-i", f"http://127.0.0.1:{snapshot_port}/stream.mjpg",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                    "-pix_fmt", "yuv420p", "-g", str(fps),
-                    "-b:v", "600k", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url,
-                ])
-            self._camera_ffmpeg_process = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return {"status": "accepted", "streaming": True, "protocol": "webrtc_mediamtx", "fps": fps}
-        except OSError as exc:
-            return self._failure(f"Unable to start H.264 MediaMTX publisher: {exc}")
+            fps = max(10, min(int(payload.get("fps", 15)), 30))
+            snapshot_port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
+            stream_token = os.getenv("LIBOT_CAMERA_STREAM_TOKEN", "").strip()
+            input_source = os.getenv("LIBOT_CAMERA_V4L2_DEVICE", "").strip()
+            x264_flags = [
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-profile:v", "baseline", "-level", "3.1",
+                "-x264-params", "keyint=10:min-keyint=10:scenecut=0:rc-lookahead=0",
+                "-vf", "scale=640:-2",
+                "-pix_fmt", "yuv420p", "-b:v", "600k",
+                "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url,
+            ]
+            try:
+                if input_source:
+                    cmd = [
+                        "ffmpeg", "-y", "-f", "v4l2", "-framerate", str(fps),
+                        "-video_size", "640x480", "-i", input_source,
+                        *x264_flags,
+                    ]
+                else:
+                    cmd = [
+                        "ffmpeg", "-y",
+                        "-fflags", "nobuffer", "-flags", "low_delay",
+                        "-analyzeduration", "500000", "-probesize", "500000",
+                        "-f", "mjpeg",
+                    ]
+                    if stream_token:
+                        cmd.extend(["-headers", f"Authorization: Bearer {stream_token}\r\n"])
+                    cmd.extend(["-i", f"http://127.0.0.1:{snapshot_port}/stream.mjpg", *x264_flags])
+                self._camera_ffmpeg_process = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return {"status": "accepted", "streaming": True, "protocol": "webrtc_mediamtx", "fps": fps}
+            except OSError as exc:
+                return self._failure(f"Unable to start H.264 MediaMTX publisher: {exc}")
 
     def _stop_camera_stream(self) -> Dict[str, Any]:
-        if self._camera_ffmpeg_process is not None:
-            self._terminate_process(self._camera_ffmpeg_process)
-            self._camera_ffmpeg_process = None
+        with self._camera_lock:
+            if self._camera_ffmpeg_process is not None:
+                self._terminate_process(self._camera_ffmpeg_process)
+                self._camera_ffmpeg_process = None
         return {"status": "accepted", "streaming": False}
 
     def _manual_velocity(self, payload: Dict[str, Any]) -> Dict[str, Any]:
