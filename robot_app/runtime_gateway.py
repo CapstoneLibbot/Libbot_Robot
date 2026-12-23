@@ -1003,13 +1003,15 @@ class RobotRuntimeGateway:
         with self._lock:
             self.localization_state = "LOCALIZING"
 
+        attempt_timeout = max(12.0, float(getattr(self, "AMCL_LOCALIZATION_TIMEOUT_SEC", 20.0)) + 10.0)
+
         # Layer 1: Last Known Pose
         if self.last_pose_path.is_file():
             try:
                 saved = json.loads(self.last_pose_path.read_text(encoding="utf-8"))
                 if str(saved.get("map_id")) == map_id:
-                    self._set_initial_pose(saved)
-                    if self._wait_for_amcl_converged(3.0):
+                    res = self._set_initial_pose(saved)
+                    if res.get("status") == "accepted" and self._wait_for_amcl_converged(attempt_timeout):
                         return
             except Exception:
                 pass
@@ -1021,12 +1023,12 @@ class RobotRuntimeGateway:
         )
         if charger is not None:
             try:
-                self._set_initial_pose({
+                res = self._set_initial_pose({
                     "x": float(charger.get("x", charger.get("positionX", 0.0))),
                     "y": float(charger.get("y", charger.get("positionY", 0.0))),
                     "yaw": float(charger.get("theta", 0.0)),
                 })
-                if self._wait_for_amcl_converged(3.0):
+                if res.get("status") == "accepted" and self._wait_for_amcl_converged(attempt_timeout):
                     return
             except Exception:
                 pass
@@ -1041,6 +1043,22 @@ class RobotRuntimeGateway:
                     client.call_async(Empty.Request())
             except Exception:
                 pass
+
+        with self._lock:
+            self._localization_attempt_id += 1
+            attempt_id = self._localization_attempt_id
+            self._auto_return_pending_attempt_id = attempt_id
+            self._amcl_samples.clear()
+            self.localization_state = "LOCALIZING"
+            self.navigation_mode_state = "LOCALIZING"
+            self.error = None
+            self._localization_condition.notify_all()
+        threading.Thread(
+            target=self._localization_worker,
+            args=(attempt_id,),
+            daemon=True,
+            name=f"libot-localization-{attempt_id}",
+        ).start()
 
         deadline = time.monotonic() + timeout_sec
         while self._running and time.monotonic() < deadline:
@@ -1066,6 +1084,8 @@ class RobotRuntimeGateway:
             with self._lock:
                 if self.localization_state == "LOCALIZED":
                     return True
+                if self.navigation_mode_state == "ERROR":
+                    return False
             time.sleep(0.2)
         return False
 
