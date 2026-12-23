@@ -97,19 +97,32 @@ def generate_launch_description():
         ]),
 
         # =========================
-        # SLAM Toolbox
-        # Delay a little so LiDAR + STM32 start first
+        # SLAM Toolbox (managed deterministically by nav2_lifecycle_manager so it
+        # never gets stuck in inactive [2] if OnStateTransition misses an event)
         # =========================
         TimerAction(
-            period=5.0,
+            period=1.5,
             actions=[
                 IncludeLaunchDescription(
                     PythonLaunchDescriptionSource(slam_launch),
                     launch_arguments={
                         'slam_params_file': slam_params_file,
                         'use_sim_time': LaunchConfiguration('use_sim_time'),
+                        'use_lifecycle_manager': 'true',
                     }.items()
-                )
+                ),
+                Node(
+                    package='nav2_lifecycle_manager',
+                    executable='lifecycle_manager',
+                    name='lifecycle_manager_slam',
+                    output='screen',
+                    parameters=[{
+                        'use_sim_time': LaunchConfiguration('use_sim_time'),
+                        'autostart': True,
+                        'bond_timeout': 0.0,
+                        'node_names': ['slam_toolbox'],
+                    }],
+                ),
             ]
         ),
     ])
