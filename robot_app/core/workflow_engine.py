@@ -65,6 +65,7 @@ class WorkflowEngine:
         if self.runtime_gateway is not None:
             enriched_step["_zone_action_checker"] = self.runtime_gateway.navigation_zone_blocking_action
             enriched_step["_runtime_gateway"] = self.runtime_gateway
+            enriched_step["_device_identity"] = getattr(self.runtime_gateway, "device_identity", None)
         enriched_step["_event_callback"] = self._submit_touch_event
         if self.mqtt_transport is not None:
             enriched_step["_mqtt_transport"] = self.mqtt_transport
@@ -218,11 +219,6 @@ class WorkflowEngine:
         fail_fast: bool = True,
         job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        try:
-            step_defs = self._expand_inventory_workflow(step_defs)
-        except (TypeError, ValueError) as exc:
-            return {"status": "error", "job_id": job_id, "requested_count": len(step_defs),
-                    "completed_count": 0, "failed_step": None, "error": str(exc), "results": []}
         validation_error = self._validate_steps(step_defs)
         if validation_error:
             return {"status": "error", "job_id": job_id, "requested_count": len(step_defs),
@@ -238,14 +234,7 @@ class WorkflowEngine:
         visited = 0
         endpoint_targets = self.context.get("target_endpoints")
         route_factor = len(endpoint_targets) + 2 if isinstance(endpoint_targets, list) else 4
-        for definition in step_defs:
-            params = definition.get("params", {})
-            payload = params.get("payload", {}) if isinstance(params, dict) else {}
-            shelves = payload.get("shelves") if isinstance(payload, dict) else None
-            if isinstance(shelves, list):
-                route_factor = max(route_factor, len(shelves) + 2)
         maximum_steps = max(len(step_defs) * min(max(route_factor, 4), 502), 1)
-        budgeted_shelves = set()
 
         while 0 <= index < len(step_defs) and visited < maximum_steps:
             if job_id is not None and (
@@ -278,15 +267,14 @@ class WorkflowEngine:
             results.append(step_result)
             visited += 1
             succeeded = self._step_succeeded(step_result, step_def)
-            move_params = step_def.get("params") if isinstance(step_def.get("params"), dict) else step_def
-            inventory_move = step_def.get("name") == "MOVE_TO_INVENTORY_SHELF" or (
-                step_def.get("type") == "MOVE" and move_params.get("target") == "${selected_shelf.start_endpoint}")
-            if succeeded and inventory_move and self.context.get("inventory_scan_segments"):
-                shelf = self.context.get("current_shelf") or {}
-                shelf_id = str(shelf.get("shelf_id", ""))
-                if shelf_id and shelf_id not in budgeted_shelves:
-                    budgeted_shelves.add(shelf_id)
-                    maximum_steps += 3 * int(self.context.get("inventory_scan_segments")) + 15
+            detail = step_result.get("result", {}) if isinstance(step_result.get("result"), dict) else {}
+            step_error_msg = None if succeeded else str(
+                detail.get("message") or detail.get("error") or f"Step {step_result.get('step')} failed."
+            )
+            if succeeded:
+                self.context.set("last_error", None)
+            else:
+                self.context.set("last_error", step_error_msg)
             if job_id is not None:
                 with self.lock:
                     execution = self.executions.get(job_id)
@@ -295,8 +283,7 @@ class WorkflowEngine:
                         if succeeded:
                             execution["last_error"] = None
                         else:
-                            detail = step_result.get("result", {})
-                            execution["last_error"] = detail.get("message") or detail.get("error") or f"Step {step_result.get('step')} failed."
+                            execution["last_error"] = step_error_msg
                             print(
                                 f"[Workflow {job_id}] Step {execution.get('current_step')} ({step_result.get('step_type')}) FAILED: {execution['last_error']}",
                                 flush=True,
@@ -305,7 +292,7 @@ class WorkflowEngine:
                     job_id,
                     "STEP_COMPLETED" if succeeded else "STEP_FAILED",
                     result=step_result.get("result"),
-                    error=None if succeeded else str(step_result.get("result", {}).get("message") or step_result.get("result", {}).get("error") or f"Step {step_result.get('step')} failed."),
+                    error=step_error_msg,
                 )
 
             # A low-battery request takes effect only after the current step returns.
@@ -364,53 +351,6 @@ class WorkflowEngine:
             "error": "LOW_BATTERY: job interrupted at a safe step boundary." if low_battery_preempted else failure_message,
             "results": results,
         }
-
-    @staticmethod
-    def _expand_inventory_workflow(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Expand the backend's inventory scan into actual robot-side steps."""
-        expanded = copy.deepcopy(steps)
-        scan = next((s for s in expanded if isinstance(s, dict) and
-                     s.get("type") == "SCAN" and (s.get("name") == "SCAN_QR_ON_BOTH_SHELF_LEVELS"
-                         or (isinstance(s.get("params"), dict) and (s["params"].get("_inventory_shelf_scan")
-                             or s["params"].get("sweep_shelf"))))), None)
-        move = next((s for s in expanded if isinstance(s, dict) and
-                     s.get("type") == "MOVE" and (s.get("name") == "MOVE_TO_INVENTORY_SHELF"
-                         or (isinstance(s.get("params"), dict) and s["params"].get("target") == "${selected_shelf.start_endpoint}"))), None)
-        if scan is None or move is None or not isinstance(scan.get("params"), dict):
-            return expanded
-        move_params = move.get("params") if isinstance(move.get("params"), dict) else move
-        scan_params = scan.get("params") if isinstance(scan.get("params"), dict) else scan
-        shelf_scan_enabled = (
-            bool(move_params.get("_inventory_shelf_scan"))
-            or move_params.get("movement_mode") == "MOVE_ALONG_SHELF"
-            or bool(scan_params.get("_inventory_shelf_scan"))
-        )
-        if not shelf_scan_enabled:
-            return expanded
-        if (move.get("transitions") or {}).get("on_success") != scan.get("id"):
-            raise ValueError("Inventory MOVE must transition to the inventory SCAN.")
-        transitions = scan.get("transitions") or {}
-        verify_id, error_id = transitions.get("on_success"), transitions.get("on_error")
-        if not verify_id or not error_id:
-            raise ValueError("Inventory SCAN must specify success and error transitions.")
-        existing = {str(s.get("id")) for s in expanded}
-        prefix = "__inventory_scan"
-        while any(f"{prefix}_{suffix}" in existing for suffix in ("move", "scan", "evaluate")):
-            prefix += "_"
-        move_id, scan_id, evaluate_id = (f"{prefix}_{suffix}" for suffix in ("move", "scan", "evaluate"))
-        scan["params"]["_inventory_shelf_scan"] = True
-        scan["transitions"]["on_success"] = evaluate_id
-        repeated_scan = copy.deepcopy(scan)
-        repeated_scan.update(id=scan_id, name="SCAN_INVENTORY_POSITION")
-        repeated_scan["transitions"]["on_success"] = evaluate_id
-        lateral = {"id": move_id, "type": "MOVE", "name": "MOVE_ALONG_INVENTORY_SHELF",
-                   "params": {"movement_mode": "MOVE_ALONG_SHELF"}, "output_mapping": {},
-                   "transitions": {"on_success": scan_id, "on_error": error_id, "on_timeout": error_id}, "policy": {}}
-        evaluate = {"id": evaluate_id, "type": "EVALUATE", "name": "CHECK_INVENTORY_SHELF_END",
-                    "params": {"left": "${inventory_scan_complete}", "operator": "EQUAL", "right": True},
-                    "output_mapping": {}, "transitions": {"on_true": verify_id, "on_false": move_id, "on_error": error_id}, "policy": {}}
-        expanded.extend([lateral, repeated_scan, evaluate])
-        return expanded
 
     def _next_step_id(
         self,

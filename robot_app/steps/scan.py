@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib import request as urllib_request
 from urllib.error import HTTPError
@@ -372,8 +373,12 @@ class ScanStep(BaseStep):
         inspection_errors: list[str] = []
 
         def _inspect_frame(seg_number: int) -> Dict[str, Any]:
-            options = {"save_raw_dir": dataset_dir if save_dataset else None,
-                       "file_prefix": f"{shelf_code}_seg{seg_number}"}
+            options: Dict[str, Any] = {
+                "save_raw_dir": dataset_dir if save_dataset else None,
+                "file_prefix": f"{shelf_code}_seg{seg_number}",
+                "expected_levels": int(shelf.get("expected_levels") or self.config.get("expected_levels") or 2),
+                "threshold": self.config.get("threshold"),
+            }
             if new_contract:
                 remaining = self.timeout_sec - (time.monotonic() - started_at)
                 if remaining <= 0:
@@ -387,13 +392,19 @@ class ScanStep(BaseStep):
                 if new_contract:
                     inspection_errors.append(str(inspection.get("message") or "Camera inspection failed."))
                 return
+            expected_levels = int(shelf.get("expected_levels") or self.config.get("expected_levels") or 2)
             if new_contract:
                 tiers = inspection.get("tiers")
-                if not isinstance(tiers, dict) or (
-                    tiers.get("coverage_complete") is not True
-                    and tiers.get("divider_source") != "red_bar"
-                ):
-                    inspection_errors.append("Camera could not confirm both shelf levels are visible.")
+                detected_levels = tiers.get("detected_levels") if isinstance(tiers, dict) else None
+                tier_ok = isinstance(tiers, dict) and (
+                    tiers.get("coverage_complete") is True
+                    or tiers.get("divider_source") == "red_bar"
+                    or (isinstance(detected_levels, int) and detected_levels >= expected_levels)
+                )
+                if not tier_ok:
+                    inspection_errors.append(
+                        f"Camera could not confirm {expected_levels} shelf level(s) are visible."
+                    )
                     return
             if new_contract and time.monotonic() - started_at > self.timeout_sec:
                 inspection_errors.append("Shelf scan timed out.")
@@ -403,11 +414,9 @@ class ScanStep(BaseStep):
                 if new_contract:
                     inspection_errors.append("Camera returned an invalid book observation list.")
                 return
-            seg_has_issue = False
             for book in books:
                 lvl = int(book.get("level_number", 1))
                 is_tilted = bool(book.get("is_tilted", False))
-                tilt_deg = float(book.get("tilt_angle_deg", 0.0))
                 qr = str(book.get("qr_code") or "").strip()
                 if qr:
                     key = (str(qr).casefold(), lvl)
@@ -416,36 +425,21 @@ class ScanStep(BaseStep):
                             "qr_code": str(qr),
                             "level_number": lvl,
                             "is_tilted": is_tilted,
-                            "tilt_angle_deg": tilt_deg,
                         }
                     elif is_tilted:
                         seen_qrs[key]["is_tilted"] = True
                     if is_tilted:
-                        seg_has_issue = True
                         tilted_books.append({
                             "qr_code": str(qr),
                             "level_number": lvl,
-                            "tilt_angle_deg": tilt_deg,
                             "segment": seg_number,
                         })
                 elif book.get("status") == "MISSING_QR":
-                    seg_has_issue = True
                     missing_qr_books.append({
                         "level_number": lvl,
-                        "bbox": book.get("bbox"),
                         "is_tilted": is_tilted,
-                        "tilt_angle_deg": tilt_deg,
                         "segment": seg_number,
                     })
-
-            if not new_contract and seg_has_issue and inspection.get("image_base64"):
-                self._upload_inventory_evidence(
-                    context=context,
-                    shelf=shelf,
-                    image_base64=str(inspection["image_base64"]),
-                    tilted_books=tilted_books,
-                    missing_qr_books=missing_qr_books,
-                )
 
         use_continuous_sweep = (
             bool(self.config.get("continuous", True))
@@ -629,7 +623,7 @@ class ScanStep(BaseStep):
             "duration_ms": int((time.monotonic() - started_at) * 1000),
         }
         if new_contract:
-            for key in ("missing_qr_books", "missing_qr_count", "tilted_books", "tilted_count"):
+            for key in ("tilted_books", "tilted_count"):
                 result.pop(key, None)
         context.set("last_scan", result)
         return result
@@ -640,10 +634,17 @@ class ScanStep(BaseStep):
         file_prefix: str = "shelf",
         timeout_sec: Optional[float] = None,
         with_overlay: bool = True,
+        expected_levels: int = 2,
+        threshold: Optional[float] = None,
     ) -> Dict[str, Any]:
         vision_mode = str(os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or "local").strip().lower()
         if vision_mode == "remote":
-            return self._inspect_remote_frame(timeout_sec=timeout_sec, with_overlay=with_overlay)
+            return self._inspect_remote_frame(
+                timeout_sec=timeout_sec,
+                with_overlay=with_overlay,
+                expected_levels=expected_levels,
+                threshold=threshold,
+            )
         from hardware.imx500_client import send_imx500_command
 
         device = str(self.config.get("device") or os.getenv("LIBOT_SCANNER_DEVICE") or "imx500-tcp://127.0.0.1:9011")
@@ -663,6 +664,8 @@ class ScanStep(BaseStep):
         self,
         timeout_sec: Optional[float] = None,
         with_overlay: bool = False,
+        expected_levels: int = 2,
+        threshold: Optional[float] = None,
     ) -> Dict[str, Any]:
         context = getattr(self, "_active_context", None)
         base_url = str(
@@ -683,19 +686,32 @@ class ScanStep(BaseStep):
             if not image_base64:
                 return {"status": "error", "message": str(capture.get("message") if isinstance(capture, dict) else "Camera capture failed.")}
 
-            remaining = deadline - time.monotonic() if deadline is not None else 12.0
+            remaining = float(timeout_sec) if timeout_sec is not None else 12.0
             if remaining <= 0:
                 return {"status": "error", "message": "Remote vision inspection timed out."}
-            body = json.dumps({"image_base64": image_base64, "with_overlay": with_overlay}).encode("utf-8")
+            payload: Dict[str, Any] = {
+                "image_base64": image_base64,
+                "with_overlay": with_overlay,
+                "include_missing_qr": True,
+                "expected_levels": int(expected_levels),
+            }
+            if threshold is not None:
+                payload["threshold"] = float(threshold)
+            body = json.dumps(payload).encode("utf-8")
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            identity = self.config.get("_device_identity") or getattr(self.config.get("_runtime_gateway"), "device_identity", None)
+            if identity is not None:
+                headers["X-Robot-Id"] = str(getattr(identity, "robot_id", "") or "")
+                headers["X-Robot-Secret"] = str(getattr(identity, "mqtt_secret", "") or "")
+            elif os.getenv("LIBOT_ROBOT_ID") and os.getenv("LIBOT_ROBOT_SECRET"):
+                headers["X-Robot-Id"] = str(os.getenv("LIBOT_ROBOT_ID"))
+                headers["X-Robot-Secret"] = str(os.getenv("LIBOT_ROBOT_SECRET"))
             req = urllib_request.Request(
                 f"{base_url}/api/workflow-data/inventory/inspect-frame",
                 data=body,
                 method="POST",
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                headers=headers,
             )
-            mqtt_transport = self.config.get("_mqtt_transport")
-            if mqtt_transport is not None and hasattr(mqtt_transport, "media_access_token"):
-                req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
             with urllib_request.urlopen(req, timeout=min(15.0, remaining)) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
             if isinstance(result, dict):
@@ -708,43 +724,6 @@ class ScanStep(BaseStep):
             return {"status": "error", "message": f"Remote vision HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
-
-    def _upload_inventory_evidence(
-        self,
-        context: RobotContext,
-        shelf: Dict[str, Any],
-        image_base64: str,
-        tilted_books: list[Dict[str, Any]],
-        missing_qr_books: list[Dict[str, Any]],
-    ) -> None:
-        mqtt_transport = self.config.get("_mqtt_transport")
-        base_url = str(os.getenv("LIBOT_BACKEND_URL") or context.get("backend_base_url") or "").strip().rstrip("/")
-        if mqtt_transport is None or not base_url:
-            return
-        max_tilt = max((abs(float(b.get("tilt_angle_deg", 0.0))) for b in tilted_books), default=0.0)
-        body = {
-            "jobId": str(context.get("job_id") or ""),
-            "shelfId": str(shelf.get("shelf_id") or ""),
-            "shelfCode": str(shelf.get("shelf_code") or shelf.get("shelf_name") or ""),
-            "observationId": str(uuid.uuid4()),
-            "confidence": 0.90,
-            "tiltDegrees": max_tilt,
-            "imageBase64": image_base64,
-            "missingQrCount": len(missing_qr_books),
-        }
-        try:
-            req = urllib_request.Request(
-                f"{base_url}/api/workflow-data/inventory/evidence",
-                data=json.dumps(body).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-            )
-            if hasattr(mqtt_transport, "media_access_token"):
-                req.add_header("Authorization", f"Bearer {mqtt_transport.media_access_token()}")
-            with urllib_request.urlopen(req, timeout=10.0):
-                pass
-        except Exception as exc:
-            logger.warning("Failed to upload inventory evidence to backend: %s", exc)
 
     def _report_sweep_progress(
         self,

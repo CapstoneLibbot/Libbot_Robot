@@ -33,6 +33,7 @@ class ProcessDataStep(BaseStep):
         "CLASSIFY_PATROL_OBSERVATIONS",
         "UPDATE_PATH_COVERAGE",
         "GENERATE_PATROL_REPORT",
+        "RECORD_PATROL_FAILURE",
     })
 
     def execute(self, context: RobotContext) -> Any:
@@ -266,12 +267,15 @@ class ProcessDataStep(BaseStep):
                 "idempotencyKey": self._idempotency_key(action_payload, context),
             },
         )
-        if not isinstance(action_response, dict) or str(action_response.get("action_status", "")).upper() != "SUCCEEDED":
+        action_status = str(
+            action_response.get("action_status", action_response.get("actionStatus", ""))
+        ).upper() if isinstance(action_response, dict) else ""
+        if action_status != "SUCCEEDED":
             raise ValueError("Patrol action returned an invalid response.")
         metadata = {
-            "action_status": action_response.get("action_status"),
-            "request_id": action_response.get("request_id"),
-            "affected_records": action_response.get("affected_records", 0),
+            "action_status": action_status,
+            "request_id": action_response.get("request_id", action_response.get("requestId")),
+            "affected_records": action_response.get("affected_records", action_response.get("affectedRecords", 0)),
         }
         return action_response.get("data"), metadata
 
@@ -312,8 +316,10 @@ class ProcessDataStep(BaseStep):
             message = str(move_status or "Robot did not reach the endpoint.")
 
         uploader = PatrolEvidenceUploader(
-            base_url, job_id, timeout_sec=self.timeout_sec,
-            media_token_provider=(self.mqtt_transport.media_access_token if self.mqtt_transport is not None else None),
+            base_url,
+            job_id,
+            timeout_sec=self.timeout_sec,
+            robot_auth_headers=self._robot_auth_headers(),
         )
         upload = uploader.upload_and_record(
             evidence_id=evidence_id,
@@ -335,12 +341,30 @@ class ProcessDataStep(BaseStep):
             "message": message or upload.get("upload_error"),
         }
 
+    def _robot_auth_headers(self) -> Dict[str, str]:
+        identity = self.config.get("_device_identity") or getattr(self.config.get("_runtime_gateway"), "device_identity", None)
+        if identity is not None:
+            return {
+                "X-Robot-Id": str(getattr(identity, "robot_id", "") or ""),
+                "X-Robot-Secret": str(getattr(identity, "mqtt_secret", "") or ""),
+            }
+        if os.getenv("LIBOT_ROBOT_ID") and os.getenv("LIBOT_ROBOT_SECRET"):
+            return {
+                "X-Robot-Id": str(os.getenv("LIBOT_ROBOT_ID")),
+                "X-Robot-Secret": str(os.getenv("LIBOT_ROBOT_SECRET")),
+            }
+        return {}
+
     def _json_request(self, url: str, method: str = "GET", body: Any = None) -> Any:
-        if self.mqtt_transport is not None:
+        auth_headers = self._robot_auth_headers()
+        if self.mqtt_transport is not None and not auth_headers and "/api/workflow-data/" not in url:
             return self.mqtt_transport.request_http(method, url, body, timeout=self.timeout_sec)
         payload = None if body is None else json.dumps(body).encode("utf-8")
         http_request = request.Request(url, data=payload, method=method)
         http_request.add_header("Accept", "application/json")
+        for key, value in auth_headers.items():
+            if value:
+                http_request.add_header(key, value)
         if payload is not None:
             http_request.add_header("Content-Type", "application/json")
         try:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, Optional
@@ -16,11 +17,13 @@ class PatrolEvidenceUploader:
         job_id: str,
         timeout_sec: float = 12.0,
         media_token_provider: Optional[Callable[[], str]] = None,
+        robot_auth_headers: Optional[Dict[str, str]] = None,
     ):
         self.backend_base_url = backend_base_url.rstrip("/")
         self.job_id = job_id
         self.timeout_sec = max(float(timeout_sec), 1.0)
         self.media_token_provider = media_token_provider
+        self.robot_auth_headers = dict(robot_auth_headers or {})
 
     def upload_and_record(
         self,
@@ -34,6 +37,7 @@ class PatrolEvidenceUploader:
         severity: Optional[str] = None,
         endpoint_id: Optional[str] = None,
         endpoint_name: Optional[str] = None,
+        sequence: Optional[int] = None,
         message: Optional[str] = None,
         notify_librarian: bool = False,
         object_label: Optional[str] = None,
@@ -53,6 +57,7 @@ class PatrolEvidenceUploader:
             "evidenceType": evidence_type,
             "endpointId": endpoint_id,
             "endpointName": endpoint_name,
+            "sequence": sequence,
             "category": category,
             "severity": severity,
             "observedAtUtc": observed_at_utc,
@@ -87,7 +92,14 @@ class PatrolEvidenceUploader:
         req.add_header("Accept", "application/json")
         if encoded is not None:
             req.add_header("Content-Type", "application/json")
-        if self.media_token_provider is not None:
+        if self.robot_auth_headers:
+            for key, value in self.robot_auth_headers.items():
+                if value:
+                    req.add_header(key, value)
+        elif os.getenv("LIBOT_ROBOT_ID") and os.getenv("LIBOT_ROBOT_SECRET"):
+            req.add_header("X-Robot-Id", str(os.getenv("LIBOT_ROBOT_ID")))
+            req.add_header("X-Robot-Secret", str(os.getenv("LIBOT_ROBOT_SECRET")))
+        elif self.media_token_provider is not None:
             req.add_header("Authorization", f"Bearer {self.media_token_provider()}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as response:

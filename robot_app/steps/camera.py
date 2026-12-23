@@ -120,23 +120,46 @@ class CaptureImageStep(BaseStep):
             try:
                 from hardware.patrol_evidence import PatrolEvidenceUploader
 
-                mqtt_transport = self.config.get("_mqtt_transport")
+                robot_auth_headers: Dict[str, str] = {}
+                identity = self.config.get("_device_identity") or getattr(self.config.get("_runtime_gateway"), "device_identity", None)
+                if identity is not None:
+                    robot_auth_headers = {
+                        "X-Robot-Id": str(getattr(identity, "robot_id", "") or ""),
+                        "X-Robot-Secret": str(getattr(identity, "mqtt_secret", "") or ""),
+                    }
+                elif os.getenv("LIBOT_ROBOT_ID") and os.getenv("LIBOT_ROBOT_SECRET"):
+                    robot_auth_headers = {
+                        "X-Robot-Id": str(os.getenv("LIBOT_ROBOT_ID")),
+                        "X-Robot-Secret": str(os.getenv("LIBOT_ROBOT_SECRET")),
+                    }
+
                 uploader = PatrolEvidenceUploader(
                     base_url,
                     job_id,
-                    media_token_provider=(mqtt_transport.media_access_token if mqtt_transport is not None else None),
+                    robot_auth_headers=robot_auth_headers,
                 )
                 evidence_id = str(uuid.uuid4())
                 pose = context.get("current_pose")
                 endpoint = endpoint if isinstance(endpoint, dict) else {}
+                endpoint_id = self.resolve(context, self.config.get("endpoint_id")) or endpoint.get("endpoint_id")
+                endpoint_name = (
+                    self.resolve(context, self.config.get("endpoint_name"))
+                    or endpoint.get("name")
+                    or endpoint.get("endpoint_name")
+                )
+                raw_seq = self.resolve(context, self.config.get("sequence"))
+                if raw_seq is None:
+                    raw_seq = endpoint.get("sequence")
+                sequence = int(raw_seq) if raw_seq is not None else None
                 upload_info = uploader.upload_and_record(
                     evidence_id=evidence_id,
                     evidence_type="ENDPOINT_CAPTURE",
                     path_id=None,
                     image=jpeg,
                     observed_at_utc=captured_at,
-                    endpoint_id=endpoint.get("endpoint_id"),
-                    endpoint_name=endpoint.get("name"),
+                    endpoint_id=str(endpoint_id) if endpoint_id is not None else None,
+                    endpoint_name=str(endpoint_name) if endpoint_name is not None else None,
+                    sequence=sequence,
                     robot_pose=pose if isinstance(pose, dict) else None,
                     notify_librarian=False,
                 )

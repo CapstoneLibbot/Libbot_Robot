@@ -17,23 +17,18 @@ class MoveStep(BaseStep):
     Executes AMR navigation on a 2D map through the navigation HAL.
     """
 
-    SPEED_MODES = {"NORMAL", "SLOW_GUIDE", "PATROL"}
-    OBSTACLE_POLICIES = {"WAIT_RESUME", "REROUTE", "DETECT_AND_WAIT"}
-    OBSTACLE_POLICY_ALIASES = {"WAIT": "WAIT_RESUME"}
     INVENTORY_TARGET_SEGMENT_M = 0.15
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         super().__init__(config)
         self.target = self.config.get("target")
         self.endpoint_id = self.config.get("endpoint_id")
-        self.speed_mode = self._normalize_enum(self.config.get("speed_mode", self.config.get("speed")), "NORMAL")
-        self.obstacle_policy = self._normalize_obstacle_policy(self.config.get("obstacle_policy"))
+        self.max_speed = self._extract_optional_float(self.config.get("max_speed"))
         self.scan_while_moving = bool(self.config.get("scan_while_moving", False))
         self.timeout_sec = self._extract_optional_int(self.config.get("timeout_sec"))
         self.path_id = self.config.get("path_id")
         self.navigation = NavigationController()
         self._cancel_requested = threading.Event()
-        self._patrol_obstacle_monitor = None
         self.zone_action_checker = self.config.get("_zone_action_checker")
         self.runtime_gateway = self.config.get("_runtime_gateway")
         self.shelf_motion = None
@@ -45,8 +40,6 @@ class MoveStep(BaseStep):
 
     def stop(self) -> None:
         self._cancel_requested.set()
-        if self._patrol_obstacle_monitor is not None:
-            self._patrol_obstacle_monitor.abort()
         self.navigation.stop()
         if self.shelf_motion is not None:
             self.shelf_motion.stop()
@@ -109,14 +102,14 @@ class MoveStep(BaseStep):
                 duration_ms=int((time.monotonic() - started_at) * 1000),
             )
 
-    def _normalize_enum(self, value: Any, default: str) -> str:
+    def _extract_optional_float(self, value: Any) -> Optional[float]:
         if value is None:
-            return default
-        return str(value).upper()
-
-    def _normalize_obstacle_policy(self, value: Any) -> str:
-        policy = self._normalize_enum(value, "WAIT_RESUME")
-        return self.OBSTACLE_POLICY_ALIASES.get(policy, policy)
+            return None
+        try:
+            parsed = float(value)
+            return parsed
+        except (TypeError, ValueError):
+            return None
 
     def _extract_optional_int(self, value: Any) -> Optional[int]:
         if value is None:
@@ -250,13 +243,8 @@ class MoveStep(BaseStep):
         return {"target": {"endpoint_id": destination["endpoint_id"]}, "path_id": self.resolve(context, self.path_id)}, None
 
     def _validate_navigation_options(self) -> Optional[str]:
-        if self.speed_mode not in self.SPEED_MODES:
-            return f"Invalid speed_mode '{self.speed_mode}'. Expected one of: {', '.join(sorted(self.SPEED_MODES))}."
-        if self.obstacle_policy not in self.OBSTACLE_POLICIES:
-            return (
-                f"Invalid obstacle_policy '{self.obstacle_policy}'. "
-                f"Expected one of: {', '.join(sorted(self.OBSTACLE_POLICIES))}."
-            )
+        if self.max_speed is not None and (not math.isfinite(self.max_speed) or self.max_speed <= 0.0):
+            return f"Invalid max_speed '{self.max_speed}'. Expected a positive number in m/s."
         return None
 
     def _error_payload(self, context: RobotContext, message: str, *, error_code: str = "INVALID_INPUT",
@@ -275,8 +263,7 @@ class MoveStep(BaseStep):
             "error_code": error_code,
             "duration_ms": duration_ms,
             "obstacle_info": None,
-            "speed_mode": self.speed_mode,
-            "obstacle_policy": self.obstacle_policy,
+            "max_speed": self.max_speed,
             "scan_while_moving": self.scan_while_moving,
             "timeout_sec": self.timeout_sec,
             "current_pose": current_pose,
@@ -337,108 +324,21 @@ class MoveStep(BaseStep):
         goal = {
             "target": resolved_goal.get("target"),
             "path_id": resolved_goal.get("path_id"),
-            "speed_mode": self.speed_mode,
-            "obstacle_policy": self.obstacle_policy,
+            "max_speed": self.max_speed,
             "scan_while_moving": self.scan_while_moving,
             "timeout_sec": self.timeout_sec,
             "current_pose": current_pose,
         }
         capture_started = False
-        patrol_obstacle_monitor = None
-        patrol_obstacle_monitor_factory = None
-        patrol_obstacle_start_error = None
-        patrol_obstacle_reporting_error = None
-        incident_latch = {}
-        patrol_deadline = started_at + float(self.timeout_sec or 60.0)
-        camera_config = self.config.get("_patrol_camera")
-        enable_obstacle_monitor = str(
-            os.getenv("LIBOT_PATROL_OBSTACLE_MONITOR")
-            or self.config.get("patrol_obstacle_monitor")
-            or ""
-        ).strip().lower() in {"1", "true", "yes", "on"}
-        if enable_obstacle_monitor and (self.scan_while_moving or self.speed_mode == "PATROL") \
-                and self.runtime_gateway is not None \
-                and callable(getattr(self.runtime_gateway, "get_patrol_obstacle_state", None)):
-            try:
-                from hardware.patrol_obstacle_monitor import PatrolObstacleMonitor
-                begin_tracking = getattr(self.runtime_gateway, "start_patrol_obstacle_tracking", None)
-                if callable(begin_tracking):
-                    begin_tracking(requested_target)
-                camera_config = camera_config if isinstance(camera_config, dict) else {}
-                patrol_obstacle_monitor_factory = lambda: PatrolObstacleMonitor(
-                    scanner_device=str(camera_config.get("device") or ""),
-                    backend_base_url=str(
-                        os.getenv("LIBOT_BACKEND_URL")
-                        or self.config.get("backend_base_url")
-                        or context.get("backend_base_url")
-                        or ""
-                    ).strip().rstrip("/"),
-                    job_id=str(context.get("job_id") or ""),
-                    path_id=str(resolved_goal.get("path_id") or ""),
-                    waypoint=requested_target,
-                    runtime_gateway=self.runtime_gateway,
-                    on_blocked=self.navigation.stop,
-                    incident_latch=incident_latch,
-                    deadline=patrol_deadline,
-                    media_token_provider=(self.config.get("_mqtt_transport").media_access_token
-                                          if self.config.get("_mqtt_transport") is not None else None),
-                )
-                patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
-                self._patrol_obstacle_monitor = patrol_obstacle_monitor
-                patrol_obstacle_monitor.start()
-            except Exception as exc:
-                patrol_obstacle_start_error = f"Could not start patrol obstacle reporting ({type(exc).__name__})."
         if self.scan_while_moving and self.runtime_gateway is not None:
             begin_capture = getattr(self.runtime_gateway, "begin_patrol_capture", None)
             if callable(begin_capture):
                 begin_capture()
                 capture_started = True
         try:
-            patrol_retries = 0
-            while True:
-                if patrol_obstacle_monitor_factory is not None:
-                    remaining = patrol_deadline - time.monotonic()
-                    if remaining <= 0:
-                        nav_result = {"move_status": "FAILED", "nav2_result_code": "TIMEOUT", "message": "Patrol MOVE deadline exceeded."}
-                        break
-                    goal["timeout_sec"] = remaining
-                    goal["deadline_monotonic"] = patrol_deadline
-                nav_result = self.navigation.navigate(goal)
-                if patrol_obstacle_monitor is None:
-                    break
-                patrol_obstacle_monitor.stop()
-                if patrol_obstacle_monitor.last_error:
-                    patrol_obstacle_reporting_error = patrol_obstacle_monitor.last_error
-                retry_navigation = (
-                    patrol_obstacle_monitor.interrupted_event.is_set()
-                    and not self._cancel_requested.is_set()
-                    and nav_result.get("move_status") != "COMPLETED"
-                    and patrol_obstacle_monitor_factory is not None
-                )
-                if not retry_navigation:
-                    break
-                patrol_retries += 1
-                if patrol_retries > 3 or time.monotonic() >= patrol_deadline:
-                    nav_result = {"move_status": "FAILED", "nav2_result_code": "PATROL_REPLAN_LIMIT",
-                                  "message": "Patrol could not safely reach the endpoint after replanning."}
-                    break
-                try:
-                    patrol_obstacle_monitor = patrol_obstacle_monitor_factory()
-                    self._patrol_obstacle_monitor = patrol_obstacle_monitor
-                    patrol_obstacle_monitor.start()
-                except Exception as exc:
-                    patrol_obstacle_reporting_error = (
-                        f"Could not resume patrol obstacle reporting ({type(exc).__name__})."
-                    )
-                    patrol_obstacle_monitor = None
-                    break
+            nav_result = self.navigation.navigate(goal)
         finally:
             capture = {"observations": [], "actual_distance_m": 0.0}
-            if patrol_obstacle_monitor is not None:
-                patrol_obstacle_monitor.stop()
-                if patrol_obstacle_monitor.last_error:
-                    patrol_obstacle_reporting_error = patrol_obstacle_monitor.last_error
-            self._patrol_obstacle_monitor = None
             if capture_started:
                 finish_capture = getattr(self.runtime_gateway, "finish_patrol_capture", None)
                 if callable(finish_capture):
@@ -502,8 +402,7 @@ class MoveStep(BaseStep):
             "nav2_result_code": nav2_result_code,
             "duration_ms": duration_ms,
             "obstacle_info": obstacle_info,
-            "speed_mode": self.speed_mode,
-            "obstacle_policy": self.obstacle_policy,
+            "max_speed": self.max_speed,
             "path_id": resolved_goal.get("path_id"),
             "scan_while_moving": self.scan_while_moving,
             "timeout_sec": self.timeout_sec,
@@ -511,9 +410,6 @@ class MoveStep(BaseStep):
             "observations": capture.get("observations", []),
             "actual_distance_m": float(capture.get("actual_distance_m", 0.0) or 0.0),
         }
-        obstacle_reporting_error = patrol_obstacle_start_error or patrol_obstacle_reporting_error
-        if obstacle_reporting_error:
-            result["patrol_obstacle_reporting_error"] = obstacle_reporting_error
         if message:
             result["message"] = message
         return result
