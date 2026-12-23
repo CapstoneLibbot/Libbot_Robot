@@ -991,10 +991,13 @@ class RobotRuntimeGateway:
     def _emit_map_load_failed(self, map_id: str, reason: str) -> None:
         self._persist_last_pose_if_needed()
         if self.mqtt_transport is not None:
-            self.mqtt_transport.publish_event(
-                "MAP_LOAD_FAILED",
-                {"map_id": map_id, "reason": reason},
-            )
+            try:
+                self.mqtt_transport.publish_event(
+                    "MAP_LOAD_FAILED",
+                    {"map_id": map_id, "reason": reason},
+                )
+            except Exception as exc:
+                print(f"Warning: could not emit MAP_LOAD_FAILED event: {exc}", flush=True)
 
     def _run_auto_localization(self, map_id: str, endpoints: list[Dict[str, Any]]) -> None:
         with self._lock:
