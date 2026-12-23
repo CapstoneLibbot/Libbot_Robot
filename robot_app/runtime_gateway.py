@@ -558,8 +558,9 @@ class RobotRuntimeGateway:
         encoded_secret = quote(str(mqtt_secret), safe="")
         rtsp_url = f"rtsp://{encoded_user}:{encoded_secret}@{mediamtx_host}:{mediamtx_port}/robots/{encoded_user}"
 
-        fps = max(10, min(int(payload.get("fps", 24)), 30))
+        fps = max(10, min(int(payload.get("fps", 15)), 30))
         snapshot_port = int(os.getenv("LIBOT_CAMERA_STREAM_PORT", "9012"))
+        stream_token = os.getenv("LIBOT_CAMERA_STREAM_TOKEN", "").strip()
         input_source = os.getenv("LIBOT_CAMERA_V4L2_DEVICE", "").strip()
         try:
             if input_source:
@@ -567,14 +568,19 @@ class RobotRuntimeGateway:
                     "ffmpeg", "-y", "-f", "v4l2", "-framerate", str(fps),
                     "-video_size", "640x480", "-i", input_source,
                     "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                    "-b:v", "600k", "-f", "rtsp", rtsp_url,
+                    "-pix_fmt", "yuv420p", "-g", str(fps),
+                    "-b:v", "600k", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url,
                 ]
             else:
-                cmd = [
-                    "ffmpeg", "-y", "-re", "-f", "mjpeg", "-i", f"http://127.0.0.1:{snapshot_port}/stream.mjpg",
+                cmd = ["ffmpeg", "-y", "-re", "-f", "mjpeg"]
+                if stream_token:
+                    cmd.extend(["-headers", f"Authorization: Bearer {stream_token}\r\n"])
+                cmd.extend([
+                    "-i", f"http://127.0.0.1:{snapshot_port}/stream.mjpg",
                     "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                    "-b:v", "600k", "-f", "rtsp", rtsp_url,
-                ]
+                    "-pix_fmt", "yuv420p", "-g", str(fps),
+                    "-b:v", "600k", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url,
+                ])
             self._camera_ffmpeg_process = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
