@@ -637,7 +637,14 @@ class ScanStep(BaseStep):
         expected_levels: int = 2,
         threshold: Optional[float] = None,
     ) -> Dict[str, Any]:
-        vision_mode = str(os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or "local").strip().lower()
+        default_vision_mode = (
+            "remote"
+            if (os.getenv("LIBOT_BACKEND_URL") or self.config.get("backend_base_url"))
+            else "local"
+        )
+        vision_mode = str(
+            os.getenv("LIBOT_VISION_MODE") or self.config.get("vision_mode") or default_vision_mode
+        ).strip().lower()
         if vision_mode == "remote":
             return self._inspect_remote_frame(
                 timeout_sec=timeout_sec,
