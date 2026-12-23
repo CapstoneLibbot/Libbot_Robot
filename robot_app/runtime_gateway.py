@@ -572,7 +572,12 @@ class RobotRuntimeGateway:
                     "-b:v", "600k", "-f", "rtsp", "-rtsp_transport", "tcp", rtsp_url,
                 ]
             else:
-                cmd = ["ffmpeg", "-y", "-re", "-f", "mjpeg"]
+                cmd = [
+                    "ffmpeg", "-y",
+                    "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-analyzeduration", "500000", "-probesize", "500000",
+                    "-f", "mjpeg",
+                ]
                 if stream_token:
                     cmd.extend(["-headers", f"Authorization: Bearer {stream_token}\r\n"])
                 cmd.extend([
