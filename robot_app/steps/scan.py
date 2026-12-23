@@ -45,7 +45,8 @@ class ScanStep(BaseStep):
         self.scanner = BarcodeScanner(scanner_settings)
     def execute(self, context: RobotContext) -> Any:
         op = str(self.config.get("operation") or self.config.get("action") or self.name or "").upper()
-        if (context.metadata.get("inventory_local_scope") or isinstance(context.get("selected_shelf"), dict)) and not self.config.get("_inventory_shelf_scan"):
+        has_shelf_config = bool(self.config.get("shelf_id") and self.config.get("start_endpoint"))
+        if (context.metadata.get("inventory_local_scope") or isinstance(context.get("selected_shelf"), dict) or has_shelf_config) and not self.config.get("_inventory_shelf_scan"):
             if "timeout_sec" not in self.config:
                 self.timeout_sec = 120.0
             return self._sweep_and_scan_shelf(context)
@@ -306,8 +307,18 @@ class ScanStep(BaseStep):
     def _sweep_and_scan_shelf(self, context: RobotContext) -> Dict[str, Any]:
         started_at = time.monotonic()
         self._active_context = context
-        new_contract = bool(context.metadata.get("inventory_local_scope")) or isinstance(context.get("selected_shelf"), dict)
-        shelf = context.get("selected_shelf") if new_contract else context.get("current_shelf")
+        has_shelf_config = bool(self.config.get("shelf_id") and self.config.get("start_endpoint"))
+        new_contract = bool(context.metadata.get("inventory_local_scope")) or isinstance(context.get("selected_shelf"), dict) or has_shelf_config
+        if has_shelf_config:
+            shelf = {
+                "shelf_id": self.resolve(context, self.config.get("shelf_id")),
+                "shelf_code": self.resolve(context, self.config.get("shelf_code")),
+                "start_endpoint": self.resolve(context, self.config.get("start_endpoint")),
+                "end_endpoint": self.resolve(context, self.config.get("end_endpoint")) or self.resolve(context, self.config.get("start_endpoint")),
+                "expected_levels": self.resolve(context, self.config.get("expected_levels")) or 2,
+            }
+        else:
+            shelf = context.get("selected_shelf") if new_contract else context.get("current_shelf")
         if new_contract:
             context.set("scanned_items", None)
         if not isinstance(shelf, dict):
@@ -377,7 +388,7 @@ class ScanStep(BaseStep):
                 "save_raw_dir": dataset_dir if save_dataset else None,
                 "file_prefix": f"{shelf_code}_seg{seg_number}",
                 "expected_levels": int(shelf.get("expected_levels") or self.config.get("expected_levels") or 2),
-                "threshold": self.config.get("threshold"),
+                "threshold": self.config.get("threshold", self.config.get("book_detect_conf_threshold")),
             }
             if new_contract:
                 remaining = self.timeout_sec - (time.monotonic() - started_at)
