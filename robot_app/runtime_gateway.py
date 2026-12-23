@@ -450,12 +450,13 @@ class RobotRuntimeGateway:
             result["stm32_acknowledged"] = True
         return result
 
-    def _handle_start_mapping_command(self, _payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_start_mapping_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         # The real runtime's auto-navigation worker may still be waiting for
         # a saved map. A mapping request is an explicit mode choice: keep
         # that worker from starting Nav2 while SLAM is active.
         self._navigation_bootstrap_complete = True
-        return self._start_mapping()
+        map_id = str(payload.get("map_id") or "").strip() or None
+        return self._start_mapping(map_id)
 
     def _handle_start_autonomous_mapping_command(self, _payload: Dict[str, Any]) -> Dict[str, Any]:
         self._navigation_bootstrap_complete = True
@@ -464,9 +465,12 @@ class RobotRuntimeGateway:
     def _handle_stop_mapping_command(self, message: str) -> Dict[str, Any]:
         self._terminate_process(self._mapping_process)
         self._mapping_process = None
+        self._mapping_map_id = None
         self._autonomous_mapping_active = False
         self._autonomous_mapping_state = "STOPPED"
         self._autonomous_mapping_message = message
+        with self._lock:
+            self._map = None
         self._publish_stop()
         return {"status": "accepted"}
 
@@ -764,13 +768,20 @@ class RobotRuntimeGateway:
             self._navigation_timeout_clear_locked()
             self.error = None
 
-    def _start_mapping(self) -> Dict[str, Any]:
+    def _start_mapping(self, map_id: Optional[str] = None) -> Dict[str, Any]:
         if self._node is None:
             return self._failure(self.error or "ROS is unavailable.")
         if self._mapping_process is not None and self._mapping_process.poll() is None:
             if self._autonomous_mapping_active:
                 return self._failure("Stop autonomous mapping before switching to manual SLAM.")
-            return {"status": "accepted", "message": "SLAM mapping is already running."}
+            current_map_id = getattr(self, "_mapping_map_id", None)
+            if map_id and current_map_id == map_id:
+                return {"status": "accepted", "message": "SLAM mapping is already running."}
+            self._terminate_process(self._mapping_process)
+            self._mapping_process = None
+            self._mapping_map_id = None
+            with self._lock:
+                self._map = None
         try:
             self._stop_navigation_for_mapping()
             self._mapping_process = subprocess.Popen(
@@ -785,7 +796,9 @@ class RobotRuntimeGateway:
             time.sleep(0.25)
             if self._mapping_process.poll() is not None:
                 self._mapping_process = None
+                self._mapping_map_id = None
                 return self._failure("Could not start the SLAM mapping launch.")
+            self._mapping_map_id = map_id
             with self._lock:
                 self._resume_navigation_after_manual_stop = False
             return {"status": "accepted"}
@@ -873,7 +886,10 @@ class RobotRuntimeGateway:
         if self._mapping_process is not None:
             self._terminate_process(self._mapping_process)
             self._mapping_process = None
+        self._mapping_map_id = None
         self._autonomous_mapping_active = False
+        with self._lock:
+            self._map = None
         self._publish_stop()
 
         pgm_path = tmp_dir / "map.pgm"
