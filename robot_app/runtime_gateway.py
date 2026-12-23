@@ -1713,6 +1713,8 @@ class RobotRuntimeGateway:
                         self._navigation_lifecycle_paused = True
                 return
             with self._lock:
+                if self._auto_return_pending_attempt_id == attempt_id:
+                    self._auto_return_pending_attempt_id = None
                 self.localization_state = "LOCALIZED"
                 self.navigation_mode_state = "READY"
                 self.error = None
