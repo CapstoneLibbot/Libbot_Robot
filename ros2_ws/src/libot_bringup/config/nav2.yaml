@@ -271,7 +271,6 @@ global_costmap:
       plugins:
       - static_layer
       - obstacle_layer
-      - range_layer
       - inflation_layer
       filters:
       - keepout_filter
