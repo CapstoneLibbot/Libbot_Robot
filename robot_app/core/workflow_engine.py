@@ -1040,7 +1040,8 @@ class WorkflowEngine:
 
         if step_type == "SCAN":
             scanner = hardware.get("scanner", {})
-            if (self.context.metadata.get("inventory_local_scope") or isinstance(self.context.get("selected_shelf"), dict)) and not enriched.get("_inventory_shelf_scan"):
+            has_shelf_scan_params = bool(enriched.get("shelf_id") and enriched.get("start_endpoint"))
+            if (self.context.metadata.get("inventory_local_scope") or isinstance(self.context.get("selected_shelf"), dict) or has_shelf_scan_params) and not enriched.get("_inventory_shelf_scan"):
                 enriched.setdefault("timeout_sec", 120)
             if str(enriched.get("sensor", "camera")).lower() != "patrol_observation":
                 enriched["device"] = scanner.get("device", enriched.get("device", enriched.get("sensor", "camera")))

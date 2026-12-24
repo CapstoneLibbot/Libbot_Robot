@@ -47,7 +47,7 @@ class ScanStep(BaseStep):
         op = str(self.config.get("operation") or self.config.get("action") or self.name or "").upper()
         has_shelf_config = bool(self.config.get("shelf_id") and self.config.get("start_endpoint"))
         if (context.metadata.get("inventory_local_scope") or isinstance(context.get("selected_shelf"), dict) or has_shelf_config) and not self.config.get("_inventory_shelf_scan"):
-            if "timeout_sec" not in self.config:
+            if "timeout_sec" not in self.config or (has_shelf_config and self.timeout_sec < 30.0):
                 self.timeout_sec = 120.0
             return self._sweep_and_scan_shelf(context)
         if op == "SWEEP_AND_SCAN_SHELF" or self.config.get("sweep_shelf"):
