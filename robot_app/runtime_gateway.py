@@ -2381,10 +2381,17 @@ class RobotRuntimeGateway:
                         else:
                             raise ValueError(f"Unsupported navigation mask encoding '{encoding}'.")
                     image.write(" ".join(values) + "\n")
+            if encoding == "SPEED_LIMIT":
+                # Keep scale-mode speed limits linear across 0..100 without thresholding low speeds (<= 0.19 m/s) to 0.
+                occupied_thresh = 1.0
+                free_thresh = 0.0
+            else:
+                occupied_thresh = 0.65
+                free_thresh = 0.196
             yaml_path.write_text(
                 f"image: {pgm_path.name}\nresolution: {resolution:.12g}\n"
                 f"origin: [{origin_x:.12g}, {origin_y:.12g}, {origin_yaw:.12g}]\n"
-                f"negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\nmode: {mode}\n",
+                f"negate: 0\noccupied_thresh: {occupied_thresh:g}\nfree_thresh: {free_thresh:g}\nmode: {mode}\n",
                 encoding="utf-8",
             )
 
