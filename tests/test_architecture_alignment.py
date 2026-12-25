@@ -27,25 +27,13 @@ def test_command_ttl_expiration_checks_sent_at_utc():
     assert RobotMqttTransport._is_command_expired(expired_at) is True
 
 
-def test_notify_skips_speaker_tts_when_capability_disabled():
-    step = NotifyStep({
-        "channel": "SPEAKER_TTS",
-        "content": "Hello",
-        "_capabilities": {"has_speaker": False},
-    })
-    result = step.execute(RobotContext())
-
-    assert result["status"] == "notified"
-    assert result["delivery"] == "skipped"
-
-
 def test_preflight_requires_localized_state():
     gateway = SimpleNamespace(
         _node=object(),
         error=None,
         localization_state="UNLOCALIZED",
         navigation_ready=lambda timeout_sec=2.0: True,
-        capabilities={"has_camera": False, "has_speaker": False},
+        capabilities={"has_camera": False, "has_auto_dock": False},
     )
     engine = WorkflowEngine({}, gateway)
     result = engine._preflight(require_hardware=False)
@@ -61,14 +49,14 @@ def test_preflight_respects_disabled_capabilities():
         error=None,
         localization_state="LOCALIZED",
         navigation_ready=lambda timeout_sec=2.0: True,
-        capabilities={"has_camera": False, "has_speaker": False},
+        capabilities={"has_camera": False, "has_auto_dock": False},
     )
     engine = WorkflowEngine({}, gateway)
     result = engine._preflight(require_hardware=True, require_robot_ui=False)
 
     assert result["status"] == "ok"
     assert result["checks"]["scanner"] == "disabled_by_capability"
-    assert result["checks"]["speaker"] == "disabled_by_capability"
+    assert result["checks"]["speaker"] == "optional_non_blocking"
 
 
 def test_stop_navigation_for_mapping_clears_active_map_and_nav_state():

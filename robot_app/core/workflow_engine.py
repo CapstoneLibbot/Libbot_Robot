@@ -678,10 +678,7 @@ class WorkflowEngine:
                     return self._error(ui_check.get("message", "Touchscreen display is unavailable."), "PREFLIGHT_FAILED", checks=checks)
             else:
                 checks["display"] = "not_required_for_workflow"
-            if capabilities.get("has_speaker", True):
-                checks["speaker"] = "optional_non_blocking"
-            else:
-                checks["speaker"] = "disabled_by_capability"
+            checks["speaker"] = "optional_non_blocking"
         return {"status": "ok", "checks": checks}
 
     def _start_workflow(self, request: Dict[str, Any], allow_safe_queue: bool = False) -> Dict[str, Any]:

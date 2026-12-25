@@ -21,8 +21,8 @@ def decode_qr_codes(frame: Any, encoding: str = "utf-8") -> list[dict[str, Any]]
             "level_number": item["level_number"],
             "center_x": item["center_x"],
             "center_y": item["center_y"],
-            "is_tilted": bool(matched_book["is_tilted"]) if matched_book else False,
-            "tilt_angle_deg": float(matched_book["tilt_angle_deg"]) if matched_book else 0.0,
+            "is_tilted": False,
+            "tilt_angle_deg": 0.0,
             "bbox": matched_book["bbox"] if matched_book else item.get("rect"),
         })
     return output
